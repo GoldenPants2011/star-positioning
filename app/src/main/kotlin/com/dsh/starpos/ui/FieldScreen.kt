@@ -398,6 +398,14 @@ fun FieldScreen(onOpenCleanup: (() -> Unit)? = null) {
                     3 -> "高"; 2 -> "中"; 1 -> "低"; else -> "未标定"
                 }
                 Text("$hdgText · $pitchText · 罗盘精度：$acc", color = Color(0xFFBFD0E8), fontSize = 12.sp)
+                if (state.aimNote.isNotBlank()) {
+                    Text(
+                        state.aimNote,
+                        color = if (state.gnssReady) Color(0xFF7E889C) else Color(0xFFE8B45A),
+                        fontSize = 10.sp,
+                        modifier = Modifier.padding(top = 2.dp),
+                    )
+                }
                 if (state.aimPairs.isNotEmpty()) {
                     state.aimPairs.forEach { p -> Text("★ $p", color = FieldOk, fontSize = 12.sp) }
                 }
