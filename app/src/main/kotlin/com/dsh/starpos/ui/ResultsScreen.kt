@@ -65,7 +65,7 @@ import kotlin.math.sin
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-fun ResultsScreen(onBack: () -> Unit, onOpenSessions: () -> Unit, backEnabled: Boolean = true) {
+fun ResultsScreen(onBack: () -> Unit, onOpenSessions: () -> Unit, backEnabled: Boolean = true, active: Boolean = true) {
     BackHandler(enabled = backEnabled) { onBack() }
     val context = LocalContext.current
     val prefs = remember { context.getSharedPreferences("starpos", android.content.Context.MODE_PRIVATE) }
@@ -108,19 +108,33 @@ fun ResultsScreen(onBack: () -> Unit, onOpenSessions: () -> Unit, backEnabled: B
         }
     }
 
-    LaunchedEffect(Unit) {
-        withContext(Dispatchers.IO) {
-            val list = listSessions(root)
-                .map { f -> Pkg(f, SessionJointAnalyzer.kindOf(f), hasTruth = false, lens = Storage.lensOf(f.name)) }
-                .sortedWith(
-                    compareBy<Pkg> { if (it.kind == "sun" || it.kind == "moon") 0 else 1 }
-                        .thenByDescending { it.file.name },
-                )
-            withContext(Dispatchers.Main) {
-                pkgs = list
-                status = "已发现 ${list.size} 个包；选择同地点、同设备的太阳/月亮包（真值在解算时读取）"
+    fun refreshPackages() {
+        scope.launch {
+            withContext(Dispatchers.IO) {
+                val files = listSessions(root)   // 已按 lastModified 降序
+                // 首屏只按文件名判类型：新包立即出现，不等 100+ 旧包逐个解压 manifest
+                val fast = files.map { f ->
+                    Pkg(f, SessionJointAnalyzer.kindOfName(f), hasTruth = false, lens = Storage.lensOf(f.name))
+                }
+                withContext(Dispatchers.Main) {
+                    pkgs = fast
+                    status = "已发现 ${fast.size} 个包；旧包类型识别中…"
+                }
+                // 后台补全旧包类型；缓存后后续刷新很快
+                val typed = files.map { f ->
+                    Pkg(f, SessionJointAnalyzer.kindOf(f), hasTruth = false, lens = Storage.lensOf(f.name))
+                }
+                withContext(Dispatchers.Main) {
+                    if (pkgs.map { it.file.name } == files.map { it.name }) {
+                        pkgs = typed
+                        status = "已发现 ${typed.size} 个包；选择同地点、同设备的太阳/月亮包（真值在解算时读取）"
+                    }
+                }
             }
         }
+    }
+    LaunchedEffect(active) {
+        if (active) refreshPackages()
     }
 
     fun selectedFiles() = pkgs.filter { it.file.name in selected }
@@ -376,6 +390,11 @@ fun ResultsScreen(onBack: () -> Unit, onOpenSessions: () -> Unit, backEnabled: B
                 Column(Modifier.padding(12.dp)) {
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                         Text("采集包（新包带 sun-/moon- 前缀）", color = AppText, fontSize = 12.sp, modifier = Modifier.weight(1f))
+                        Text(
+                            "刷新",
+                            color = AppAccent, fontSize = 10.sp,
+                            modifier = Modifier.clickable { refreshPackages() }.padding(horizontal = 6.dp, vertical = 4.dp),
+                        )
                         Text(
                             if (showAllPacks) "收起" else "展开全部（${pkgs.size}）",
                             color = AppAccent, fontSize = 10.sp,

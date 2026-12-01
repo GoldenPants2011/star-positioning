@@ -83,6 +83,10 @@ class FieldSessionController(private val context: Context) {
         val solved: Boolean,
         val matched: Int,
         val hint: String,
+        /** 月/日/HDR 帧的简短阶段标签（如 HDR短曝光 / HDR长曝光）。 */
+        val phase: String = "",
+        /** 非星光帧的自定义指标行（设置后 UI 不再显示检测/云量/PSF/匹配）。 */
+        val detail: String = "",
     )
 
     data class State(
@@ -1104,6 +1108,45 @@ class FieldSessionController(private val context: Context) {
                         ?: frame.pixels8?.let { p -> FloatArray(p.size) { (p[it].toInt() and 0xFF) / 255f } }
                     var quality = Quality(i, 0, 1.0, 0.0, false, 0, "无像素")
                     if (lum != null) {
+                        // 月亮模式：不做星图匹配；HDR 短帧拟合月面，长帧只作背景/土星参考。
+                        val moonMode = _state.value.previewMode == 3 || _state.value.previewMode == 5
+                        if (moonMode) {
+                            val hdrLong = spec.hdrLongNs > 0L && i >= spec.frames
+                            val fit = if (hdrLong) null else Moon.fitDisk(
+                                lum, meta.width, meta.height, minAreaPx = 32, minRadiusPx = 2.5,
+                            )
+                            var over = 0
+                            for (v in lum) if (v > 0.98f) over++
+                            val overFrac = if (lum.isEmpty()) 0.0 else over.toDouble() / lum.size
+                            val phase = when {
+                                hdrLong -> "HDR长曝光"
+                                spec.hdrLongNs > 0L -> "HDR短曝光"
+                                else -> "月亮"
+                            }
+                            val detail = when {
+                                hdrLong -> "长曝光帧：月面过曝 %.0f%%；用于背景/土星与 HDR 合成，不参与月面高度拟合".format(overFrac * 100)
+                                fit != null -> "月面 R=%.1f px · 圆心(%.1f,%.1f) · 亮部 %.0f%% · 过曝 %.0f%% · 边缘 %.2f".format(
+                                    fit.radiusPx, fit.cx, fit.cy, fit.litFraction * 100, overFrac * 100, fit.edgeScore,
+                                )
+                                else -> "未拟合到月亮圆面 · 过曝 %.0f%%（对准月亮或调整曝光/ISO）".format(overFrac * 100)
+                            }
+                            val hint = when {
+                                hdrLong -> "HDR 长曝光帧仅作参考：结果页只用短曝光帧拟合月面"
+                                overFrac > 0.35 -> "月面过曝：降低 ISO 或缩短曝光"
+                                fit == null -> "未检测到月亮：检查对准/曝光，或切换到「月亮」预览模式"
+                                fit.radiusPx < 6 -> "月面太小：用更长焦/放大，或靠近画面中心"
+                                else -> "月面可解算（R=%.0f px）".format(fit.radiusPx)
+                            }
+                            quality = Quality(
+                                index = i, detections = if (fit != null) 1 else 0,
+                                cloudCover = 0.0, psfAspect = 1.0,
+                                solved = fit != null && overFrac <= 0.35,
+                                matched = 0, hint = hint, phase = phase, detail = detail,
+                            )
+                            qualities.add(quality)
+                            _state.value = _state.value.copy(qualities = qualities.toList())
+                            continue
+                        }
                         // 内参标定（近距点阵）：点阵不是恒星，不做星图解算，也不显示"匹配失败"
                         if (spec.autoMode && !spec.estimateExtrinsic) {
                             val det2 = FrameAnalyzer.analyze(

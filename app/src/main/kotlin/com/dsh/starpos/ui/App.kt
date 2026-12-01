@@ -85,6 +85,7 @@ fun StarPosApp() {
                                 onBack = { tab = AppTab.SESSIONS },
                                 onOpenSessions = { tab = AppTab.SESSIONS },
                                 backEnabled = tab == AppTab.RESULTS,
+                                active = tab == AppTab.RESULTS,
                             )
                         }
                         if (tab != AppTab.RESULTS) {

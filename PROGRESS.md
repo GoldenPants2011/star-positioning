@@ -5435,3 +5435,16 @@ r_pred = u_direct − 2(u_direct·n)n            // 应在水平面下方
 - 修复 `kindOf`：旧包打开 manifest，按备注（SUN/太阳、MOON/月亮、EXTRINSIC/CALIBRATION/标定）
   与曝光/ISO（≥500 ms 且 ISO≥1600 → star）推断类型；低曝光无备注仍交日月分支。
 - 新增 `SessionKindTest`：034851→star、日月旧包→legacy、SUN 包→sun、标定包→cal。
+
+
+## 157. HDR月亮质量提示 + 结果页刷新/日期排序（0.9.92）
+
+- HDR 月亮采集逐帧质量：
+  - 月亮/白天月亮模式不再做星图匹配；短帧用 `Moon.fitDisk` 给出月面半径、圆心、亮部、过曝、边缘分；
+  - HDR 长曝光帧标注「HDR长曝光」，明确只作背景/土星/HDR 参考，不参与月面拟合；
+  - UI 的逐帧质量支持 `phase/detail`，不再显示无意义的检测/云量/匹配。
+- 结果页日月提取：只使用最短曝光帧（HDR 长帧跳过），避免过曝长帧产生假月面高度。
+- 结果页采集包列表：
+  - 按 `lastModified()` 日期降序；
+  - 结果 Tab 激活时自动刷新，并提供「刷新」按钮；
+  - `kindOf` 增加路径+mtime 缓存，刷新不再重复解压全部旧包 manifest。
