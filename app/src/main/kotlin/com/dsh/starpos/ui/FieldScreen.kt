@@ -664,11 +664,17 @@ fun FieldScreen(onOpenCleanup: (() -> Unit)? = null) {
                     Text("逐帧质量", color = Color(0xFF8A93A6), fontSize = 12.sp)
                     state.qualities.forEach { q ->
                         Text(
-                            "帧${q.index}: 检测 ${q.detections} 颗 · 云量 %.2f · PSF %.2f · 匹配 %d".format(
-                                q.cloudCover, q.psfAspect, q.matched,
-                            ),
+                            "帧${q.index}" + (if (q.phase.isBlank()) "" else " · ${q.phase}") + ":" +
+                                if (q.detail.isBlank())
+                                    " 检测 ${q.detections} 颗 · 云量 %.2f · PSF %.2f · 匹配 %d".format(
+                                        q.cloudCover, q.psfAspect, q.matched,
+                                    )
+                                else "",
                             color = Color(0xFFBFD0E8), fontSize = 11.sp, modifier = Modifier.padding(top = 4.dp),
                         )
+                        if (q.detail.isNotBlank()) {
+                            Text("   ${q.detail}", color = Color(0xFF9AA5B8), fontSize = 10.sp)
+                        }
                         Text("   ${q.hint}", color = if (q.solved) FieldOk else FieldWarn, fontSize = 11.sp)
                     }
                     if (state.imuHz > 0) {

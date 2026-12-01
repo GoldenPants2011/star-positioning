@@ -21,6 +21,9 @@ import kotlin.math.sqrt
  */
 object SessionJointAnalyzer {
 
+    /** 旧包类型推断缓存：路径 -> (lastModified, kind)，避免每次刷新都解压 manifest。 */
+    private val kindCache = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, String>>()
+
     data class MirrorFrame(
         val index: Int,
         val mirrorAltDeg: Double,
@@ -58,16 +61,23 @@ object SessionJointAnalyzer {
         val mirrorReport: MirrorReport? = null,
     )
 
+    /** 只看文件名（快，不读包）：给列表首屏用；旧包返回 legacy。 */
+    fun kindOfName(file: File): String = when {
+        file.name.startsWith("sun-") -> "sun"
+        file.name.startsWith("moon-") -> "moon"
+        file.name.startsWith("star-") -> "star"
+        file.name.startsWith("ext-") -> "ext"
+        file.name.startsWith("cal-") -> "cal"
+        else -> "legacy"
+    }
+
     fun kindOf(file: File): String {
-        when {
-            file.name.startsWith("sun-") -> return "sun"
-            file.name.startsWith("moon-") -> return "moon"
-            file.name.startsWith("star-") -> return "star"
-            file.name.startsWith("ext-") -> return "ext"
-            file.name.startsWith("cal-") -> return "cal"
-        }
+        val named = kindOfName(file)
+        if (named != "legacy") return named
         // 旧包没有类型前缀：从 manifest 的备注/曝光/ISO 推断，避免把星光包当月亮解
-        return runCatching {
+        val cacheKey = file.absolutePath
+        kindCache[cacheKey]?.let { (mtime, kind) -> if (mtime == file.lastModified()) return kind }
+        val inferred = runCatching {
             BundleReader.open(file).use { reader ->
                 val m = reader.manifest
                 val note = m.note
@@ -84,6 +94,8 @@ object SessionJointAnalyzer {
                 }
             }
         }.getOrDefault("legacy")
+        kindCache[cacheKey] = file.lastModified() to inferred
+        return inferred
     }
 
     fun extract(context: Context, file: File, starVertical: StarVertical? = null, treatAsMirror: Boolean = false): SessionData {
@@ -173,7 +185,12 @@ object SessionJointAnalyzer {
                     (reader.manifest.note ?: "").contains("SUN", true) ||
                     (reader.manifest.note ?: "").contains("太阳")
                 AccelBiasStore.load(context)?.let { FieldAnalyzer.accelBias = it.bias }
-                for (meta in reader.frameMetas()) {
+                // HDR 日月包：长曝光帧用于背景/土星/HDR 合成，月面/日面通常过曝；
+                // 只用最短曝光帧做圆面拟合，避免把长曝光帧的假圆面混进高度观测。
+                val frameMetas = reader.frameMetas()
+                val minExpNs = frameMetas.mapNotNull { it.exposureNs.takeIf { e -> e > 0 } }.minOrNull()
+                for (meta in frameMetas) {
+                    if (minExpNs != null && meta.exposureNs > minExpNs * 3) continue
                     val f = runCatching { reader.loadFrame(meta.index) }.getOrNull() ?: continue
                     val cam = intr.toCameraIntrinsics(f.width, f.height)
                     val grav = FieldAnalyzer.gravityAt(imu, meta, orientation, extrinsic = extrinsic)
