@@ -675,6 +675,9 @@ class StarCamera(private val context: Context) {
                 disk.edgeScore > 0.02 && disk.litFraction > 0.5
             } else if (previewMode == 5) {
                 disk.edgeScore > 0.015 && disk.litFraction > 0.2
+            } else if (previewMode == 3 || previewMode == 5) {
+                // 弦月/娥眉月亮部占比很低，不能按满月阈值卡；边缘/内点适当放宽
+                disk.edgeScore > 0.008 && disk.inlierFrac > 0.30 && disk.litFraction > 0.03
             } else {
                 disk.edgeScore > 0.02 && disk.inlierFrac > 0.6 && disk.litFraction > 0.25
             }

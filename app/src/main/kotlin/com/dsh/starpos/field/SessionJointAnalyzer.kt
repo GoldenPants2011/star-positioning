@@ -5,7 +5,13 @@ package com.dsh.starpos.field
 import android.content.Context
 import com.dsh.starpos.android.AccelBiasStore
 import com.dsh.starpos.android.CatalogHolder
+import com.dsh.starpos.astro.FrameAnalyzer
 import com.dsh.starpos.astro.Moon
+import com.dsh.starpos.astro.Planets
+import com.dsh.starpos.astro.TwoBody
+import com.dsh.starpos.astro.apply
+import com.dsh.starpos.astro.mul
+import com.dsh.starpos.astro.transpose
 import com.dsh.starpos.astro.SkyContext
 import com.dsh.starpos.astro.V
 import java.io.File
@@ -247,6 +253,10 @@ object SessionJointAnalyzer {
                     )
                 }
                 fun med(v: List<Double>): Double = if (v.isEmpty()) Double.NaN else v.sorted()[v.size / 2]
+                // HDR 月亮包：长曝光帧里可能同时拍到火星/木星；尝试三体 FixObs（实验性）。
+                val planetFix = if (!isSun && !treatMirror) {
+                    tryHdrPlanetFix(file, reader, frameMetas, intr, imu, orientation, extrinsic, truth)
+                } else null
                 val report = if (treatMirror) {
                     MirrorReport(
                         frames = mirrorFrames,
@@ -261,12 +271,100 @@ object SessionJointAnalyzer {
                 SessionData(
                     file, kind, reader.manifest.note ?: "",
                     truth?.first, truth?.second, truth?.third,
-                    obs, null, null, treatMirror, mirrorOn, mirrorH, report,
+                    obs, planetFix, null, treatMirror, mirrorOn, mirrorH, report,
                 )
             }
         }.getOrElse {
             SessionData(file, kind, "", null, null, null, emptyList(), null, "${it.javaClass.simpleName}: ${it.message}")
         }
+    }
+
+    /**
+     * HDR 月亮包实验性三体：在长曝光帧里找火星/木星，与月亮组成 TwoBody.
+     *
+     * 说明：当前旧包没有保存"对准辅助预测的像素位置"，候选天体用 **GNSS 真值 + 月亮中心 + 重力**
+     * 做粗姿态定位来关联（只用真值找像素，不把它作为解算约束）；真正的解算只用天体方向 + 重力 up。
+     * 若几何/检测不稳，返回 null，绝不把可疑解塞进位置。
+     */
+    private fun tryHdrPlanetFix(
+        file: File,
+        reader: BundleReader,
+        metas: List<FrameMeta>,
+        intr: IntrinsicsRecord,
+        imu: List<ImuRow>,
+        orientation: Int,
+        extrinsic: ExtrinsicConfig?,
+        truth: Triple<Double, Double, Double>?,
+    ): JointSolver.FixObs? {
+        if (truth == null || metas.isEmpty()) return null
+        val minExp = metas.mapNotNull { it.exposureNs.takeIf { e -> e > 0 } }.minOrNull() ?: return null
+        val longs = metas.filter { it.exposureNs > minExp * 3 }
+        if (longs.isEmpty()) return null
+        val site = Moon.Site(Math.toRadians(truth.first), Math.toRadians(truth.second))
+        val results = ArrayList<Triple<Double, Double, Double>>()
+        for (meta in longs) {
+            val f = runCatching { reader.loadFrame(meta.index) }.getOrNull() ?: continue
+            val cam = intr.toCameraIntrinsics(f.width, f.height)
+            val fit = Moon.fitDisk(f.luminance, f.width, f.height, minAreaPx = 32, minRadiusPx = 2.5) ?: continue
+            val grav = FieldAnalyzer.gravityAt(imu, meta, orientation, extrinsic = extrinsic)
+            if (!grav.valid) continue
+            val up = V.unit(grav.upCam)
+            val uCam = V.unit(cam.unproject(fit.cx, fit.cy))
+            val moon = Moon.ephemerisAt(meta.wallClockUtcMs)
+            val gast = SkyContext.at(meta.wallClockUtcMs).gast
+            // 站心月亮方向：地心矢量减去观测者地心矢量（约 1° 视差，旧实现漏了）
+            val rEarthKm = 6378.137
+            val observer = V.scale(V.fromRaDec(gast, Math.toRadians(truth.first)), rEarthKm)
+            val moonGeo = V.scale(V.fromRaDec(moon.raRad, moon.decRad), moon.distanceKm)
+            val uIcr = V.unit(V.sub(moonGeo, observer))
+            val upIcr = V.fromRaDec(gast, Math.toRadians(truth.first))
+            val c1 = uCam
+            val c2 = V.unit(V.sub(up, V.scale(c1, V.dot(up, c1))))
+            val c3 = V.cross(c1, c2)
+            val i1 = uIcr
+            val i2 = V.unit(V.sub(upIcr, V.scale(i1, V.dot(upIcr, i1))))
+            val i3 = V.cross(i1, i2)
+            val C = arrayOf(doubleArrayOf(c1[0], c2[0], c3[0]), doubleArrayOf(c1[1], c2[1], c3[1]), doubleArrayOf(c1[2], c2[2], c3[2]))
+            val I = arrayOf(doubleArrayOf(i1[0], i2[0], i3[0]), doubleArrayOf(i1[1], i2[1], i3[1]), doubleArrayOf(i1[2], i2[2], i3[2]))
+            val invR = transpose(mul(I, transpose(C)))
+            val det = FrameAnalyzer.analyze(
+                f.luminance, f.width, f.height,
+                thresholdSigma = FieldAnalyzer.REAL_THRESHOLD_SIGMA, medianPrefilter = false,
+            )
+            val obs = ArrayList<TwoBody.Obs>()
+            obs.add(TwoBody.Obs(meta.wallClockUtcMs, gast, moon.raRad, moon.decRad, moon.distanceKm, uCam, 0.05))
+            for (body in listOf(Planets.Body.MARS, Planets.Body.JUPITER)) {
+                val ep = Planets.geocentric(body, meta.wallClockUtcMs)
+                val pix = cam.project(apply(invR, V.fromRaDec(ep.raRad, ep.decRad))) ?: continue
+                val cand = det.detections.minByOrNull { d -> Math.hypot(d.x - pix[0], d.y - pix[1]) } ?: continue
+                val dist = Math.hypot(cand.x - pix[0], cand.y - pix[1])
+                if (dist < maxOf(60.0, f.width * 0.04) && cand.flux > 0.0) {
+                    obs.add(TwoBody.Obs(meta.wallClockUtcMs, gast, ep.raRad, ep.decRad, ep.distanceKm,
+                        V.unit(cam.unproject(cand.x, cand.y)), 0.10))
+                }
+            }
+            if (obs.size < 3) continue
+            val fix = TwoBody.solve(obs, up) ?: continue
+            if (fix.rmsDeg > 2.0) continue
+            val err = haversineKm(fix.latDeg, fix.lonDeg, truth.first, truth.second)
+            results.add(Triple(fix.latDeg, fix.lonDeg, err))
+        }
+        if (results.isEmpty()) return null
+        val lat = results.map { it.first }.sorted()[results.size / 2]
+        val lon = results.map { it.second }.sorted()[results.size / 2]
+        return JointSolver.FixObs(
+            latRad = Math.toRadians(lat), lonRad = Math.toRadians(lon),
+            sigmaMajorM = 300_000.0, sigmaMinorM = 300_000.0, azimuthDeg = 0.0,
+            session = file.name.removeSuffix(".zip") + "-planets",
+        )
+    }
+
+    private fun haversineKm(lat1: Double, lon1: Double, lat2: Double, lon2: Double): Double {
+        val r = 6371.0
+        val d1 = Math.toRadians(lat2 - lat1); val d2 = Math.toRadians(lon2 - lon1)
+        val a = Math.sin(d1 / 2) * Math.sin(d1 / 2) +
+            Math.cos(Math.toRadians(lat1)) * Math.cos(Math.toRadians(lat2)) * Math.sin(d2 / 2) * Math.sin(d2 / 2)
+        return r * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a))
     }
 
     /**

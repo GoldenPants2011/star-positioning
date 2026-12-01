@@ -45,7 +45,7 @@ object TwoBody {
     }
 
     /** 给定位置，算所有观测的姿态残差（度²，未加权）。 */
-    private fun residualSq(latDeg: Double, lonDeg: Double, obs: List<Obs>): Double {
+    private fun residualSq(latDeg: Double, lonDeg: Double, obs: List<Obs>, upCamHint: DoubleArray? = null): Double {
         val site = Moon.Site(Math.toRadians(latDeg), Math.toRadians(lonDeg))
         val enu = ArrayList<DoubleArray>(obs.size)
         for (o in obs) {
@@ -65,11 +65,18 @@ object TwoBody {
             sum1 += a * a
             sum2 += b * b
         }
-        return minOf(sum1, sum2)
+        var cost = minOf(sum1, sum2)
+        if (upCamHint != null) {
+            val upEnu = doubleArrayOf(0.0, 0.0, 1.0)
+            val pred = V.unit(apply(r, upEnu))
+            val e = V.angle(pred, V.unit(upCamHint))
+            cost += 8.0 * e * e
+        }
+        return cost
     }
 
 
-    fun solve(obs: List<Obs>): Fix? {
+    fun solve(obs: List<Obs>, upCamHint: DoubleArray? = null): Fix? {
         if (obs.size < 2) return null
         val warnings = ArrayList<String>()
         // 不同天体的赤经赤纬差异（同一天体多次也可，但需要时间跨度）
@@ -82,7 +89,7 @@ object TwoBody {
         // 两个天体、单次观测：姿态有 3 个自由度、4 个约束 → 位置只被约束 1 个自由度（退化）。
         // 需要多历元（固定相机）或 ≥3 个天体。
         val distinctBodies = Math.toDegrees(maxSep) > 0.5
-        if (distinctBodies && spanH < 5.0 / 60.0) {
+        if (distinctBodies && spanH < 5.0 / 60.0 && obs.size < 3) {
             warnings.add("两体单次观测无法定位置（退化：只剩 1 个约束）；需固定相机隔 ≥5 分钟多次拍，或一帧里有 ≥3 个天体")
             return null
         }
@@ -100,7 +107,7 @@ object TwoBody {
         while (lat <= 80.0) {
             var lon = -180.0
             while (lon < 180.0) {
-                val c = residualSq(lat, lon, obs)
+                val c = residualSq(lat, lon, obs, upCamHint)
                 if (c < best) { best = c; bl = lat; bn = lon }
                 lon += 2.0
             }
@@ -108,12 +115,12 @@ object TwoBody {
         }
         var step = 1.0
         repeat(40) {
-            val c0 = residualSq(bl, bn, obs)
+            val c0 = residualSq(bl, bn, obs, upCamHint)
             var improved = false
             for (dl in doubleArrayOf(-step, 0.0, step)) for (dn in doubleArrayOf(-step, 0.0, step)) {
                 if (dl == 0.0 && dn == 0.0) continue
                 if (bl + dl < -85.0 || bl + dl > 85.0) continue
-                val c = residualSq(bl + dl, bn + dn, obs)
+                val c = residualSq(bl + dl, bn + dn, obs, upCamHint)
                 if (c < c0) { bl += dl; bn += dn; improved = true }
             }
             if (!improved) step *= 0.5

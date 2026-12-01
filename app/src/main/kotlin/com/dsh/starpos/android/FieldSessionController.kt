@@ -158,6 +158,8 @@ class FieldSessionController(private val context: Context) {
     val compassAccuracy: Int = -1,
     val aimBodies: List<String> = emptyList(),
     val aimPairs: List<String> = emptyList(),
+    /** 对准辅助状态（有/无 GNSS、是否需要手动位置等）。 */
+    val aimNote: String = "",
     // ---- 水镜辅助（预测直射像/反射像位置 + 托盘距离）----
     val mirrorEnabled: Boolean = false,
     val mirrorHeightM: Double = 0.4,
@@ -220,6 +222,21 @@ class FieldSessionController(private val context: Context) {
         )
     }
 
+    /** 当前预览的视场对角线（度）；拿不到内参/尺寸时返回 null。 */
+    private fun cameraDiagonalFovDeg(): Double? {
+        val intr = _state.value.intrinsics ?: return null
+        val line = _state.value.cameraLine
+        val m = Regex("active=(\\d+)[^0-9]+(\\d+)").find(line)
+        val w = m?.groupValues?.getOrNull(1)?.toDoubleOrNull() ?: intr.width.toDouble()
+        val h = m?.groupValues?.getOrNull(2)?.toDoubleOrNull() ?: intr.height.toDouble()
+        if (w <= 0 || h <= 0 || intr.width <= 0 || intr.height <= 0) return null
+        val fx = intr.fx * w / intr.width
+        val fy = intr.fy * h / intr.height
+        if (fx <= 0 || fy <= 0) return null
+        val halfDiag = Math.hypot(w / 2.0, h / 2.0)
+        return 2 * Math.toDegrees(kotlin.math.atan(halfDiag / kotlin.math.sqrt(fx * fy)))
+    }
+
     private fun startAimMonitor() {
         if (compassAim != null) return
         val ca = runCatching { CompassAim(context) }.getOrNull() ?: return
@@ -240,42 +257,85 @@ class FieldSessionController(private val context: Context) {
         val bodies = ArrayList<String>()
         val pairs = ArrayList<String>()
         val fix = runCatching { gnssRecorder.bestLive() }.getOrNull()
+        val now = System.currentTimeMillis()
+        val gast = SkyContext.at(now).gast
+        data class Body(val name: String, val alt: Double, val az: Double, val ra: Double, val dec: Double)
+        val list = ArrayList<Body>()
+        runCatching {
+            val m = Moon.ephemerisAt(now)
+            list.add(
+                Body(
+                    "月亮",
+                    if (fix != null) Math.toDegrees(Moon.altitudeRad(Moon.Site(Math.toRadians(fix.lat), Math.toRadians(fix.lon)), m, now, gast)) else Double.NaN,
+                    if (fix != null) Math.toDegrees(Moon.azimuthRad(Moon.Site(Math.toRadians(fix.lat), Math.toRadians(fix.lon)), m, gast)) else Double.NaN,
+                    m.raRad, m.decRad,
+                ),
+            )
+        }
+        for (b in listOf(Planets.Body.VENUS, Planets.Body.JUPITER, Planets.Body.MARS, Planets.Body.SATURN)) {
+            runCatching {
+                val e = Planets.geocentric(b, now)
+                list.add(
+                    Body(
+                        b.chinese,
+                        if (fix != null) Math.toDegrees(Moon.altitudeRad(Moon.Site(Math.toRadians(fix.lat), Math.toRadians(fix.lon)), e, now, gast)) else Double.NaN,
+                        if (fix != null) Math.toDegrees(Moon.azimuthRad(Moon.Site(Math.toRadians(fix.lat), Math.toRadians(fix.lon)), e, gast)) else Double.NaN,
+                        e.raRad, e.decRad,
+                    ),
+                )
+            }
+        }
+        runCatching {
+            val sun = Moon.sunEphemerisAt(now)
+            list.add(
+                Body(
+                    "太阳",
+                    if (fix != null) Math.toDegrees(Moon.altitudeRad(Moon.Site(Math.toRadians(fix.lat), Math.toRadians(fix.lon)), sun, now, gast)) else Double.NaN,
+                    if (fix != null) Math.toDegrees(Moon.azimuthRad(Moon.Site(Math.toRadians(fix.lat), Math.toRadians(fix.lon)), sun, gast)) else Double.NaN,
+                    sun.raRad, sun.decRad,
+                ),
+            )
+        }
+        val fov = cameraDiagonalFovDeg()
+        val pairList = ArrayList<Triple<Body, Body, Double>>()
+        for (i in list.indices) for (j in i + 1 until list.size) {
+            val sep = Math.toDegrees(
+                V.angle(V.fromRaDec(list[i].ra, list[i].dec), V.fromRaDec(list[j].ra, list[j].dec)),
+            )
+            if (sep < 0.5) continue
+            if (fov != null && sep > fov * 1.10) continue
+            if (fov == null && sep > 38.0) continue
+            pairList.add(Triple(list[i], list[j], sep))
+        }
+        pairList.sortBy { it.third }
         if (fix != null) {
-            val now = System.currentTimeMillis()
-            val site = Moon.Site(Math.toRadians(fix.lat), Math.toRadians(fix.lon))
-            val gast = SkyContext.at(now).gast
-            data class Body(val name: String, val alt: Double, val az: Double, val ra: Double, val dec: Double)
-            val list = ArrayList<Body>()
-            runCatching {
-                val m = Moon.ephemerisAt(now)
-                list.add(Body("月亮", Math.toDegrees(Moon.altitudeRad(site, m, now, gast)),
-                    Math.toDegrees(Moon.azimuthRad(site, m, gast)), m.raRad, m.decRad))
-            }
-            for (b in listOf(Planets.Body.VENUS, Planets.Body.JUPITER, Planets.Body.MARS, Planets.Body.SATURN)) {
-                runCatching {
-                    val e = Planets.geocentric(b, now)
-                    list.add(Body(b.chinese, Math.toDegrees(Moon.altitudeRad(site, e, now, gast)),
-                        Math.toDegrees(Moon.azimuthRad(site, e, gast)), e.raRad, e.decRad))
-                }
-            }
-            runCatching {
-                val sun = Moon.sunEphemerisAt(now)
-                list.add(Body("太阳", Math.toDegrees(Moon.altitudeRad(site, sun, now, gast)),
-                    Math.toDegrees(Moon.azimuthRad(site, sun, gast)), sun.raRad, sun.decRad))
-            }
             val visible = list.filter { it.alt > 8.0 }.sortedByDescending { it.alt }
             for (b in visible) bodies.add("%s +%.0f° / 方位 %.0f°".format(b.name, b.alt, b.az))
-            val pairList = ArrayList<Triple<Body, Body, Double>>()
-            for (i in visible.indices) for (j in i + 1 until visible.size) {
-                val sep = Math.toDegrees(
-                    V.angle(V.fromRaDec(visible[i].ra, visible[i].dec), V.fromRaDec(visible[j].ra, visible[j].dec)),
-                )
-                if (sep in 3.0..38.0) pairList.add(Triple(visible[i], visible[j], sep))
+            for ((a, b, sep) in pairList.take(4)) {
+                val ok = fov == null || sep <= fov
+                pairs.add("%s + %s：角距 %.1f°%s ← %s".format(
+                    a.name, b.name, sep,
+                    if (fov != null) "（视场对角 %.0f°）".format(fov) else "",
+                    if (ok) "可同框" else "接近/超出视场",
+                ))
             }
-            pairList.sortBy { it.third }
-            for ((a, b, sep) in pairList.take(3)) {
-                pairs.add("%s + %s：角距 %.1f° ← 可同框".format(a.name, b.name, sep))
+        } else {
+            bodies.add("候选天体：%s（高度/方位未知）".format(list.joinToString("、") { it.name }))
+            for ((a, b, sep) in pairList.take(4)) {
+                val ok = fov == null || sep <= fov
+                pairs.add("%s + %s：角距 %.1f°%s ← %s".format(
+                    a.name, b.name, sep,
+                    if (fov != null) "（视场对角 %.0f°）".format(fov) else "",
+                    if (ok) "理论上可同框" else "角距过大，可能不同框",
+                ))
             }
+        }
+        val aimNote = if (fix == null) {
+            "无 GNSS：无法计算高度/方位/地平线，以下只显示天体相互角距与视场关系（月亮视差约 1°）"
+        } else {
+            "GNSS 定位：%.5f, %.5f（±%.0f m），高度/方位可用".format(
+                fix.lat, fix.lon, runCatching { fix.accuracyM }.getOrDefault(Double.NaN),
+            )
         }
         var mirrorInfo = ""
         var mirrorMarks: List<PreviewMark> = emptyList()
@@ -292,6 +352,7 @@ class FieldSessionController(private val context: Context) {
             compassAccuracy = ca.accuracy,
             aimBodies = bodies,
             aimPairs = pairs,
+            aimNote = aimNote,
             mirrorEnabled = mirrorEnabled,
             mirrorHeightM = mirrorHeightM,
             mirrorInfo = mirrorInfo,
@@ -679,8 +740,9 @@ class FieldSessionController(private val context: Context) {
                     }
                     probe.disk?.let { d ->
                         diskStreak = if (diskStreak > 0) diskStreak + 1 else 1
-                        if (diskStreak >= 2) {
-                            val modeNow = _state.value.previewMode
+                        val modeNow = _state.value.previewMode
+                        val needDiskHits = if (modeNow == 3 || modeNow == 4 || modeNow == 5) 1 else 2
+                        if (diskStreak >= needDiskHits) {
         val label = when {
             modeNow == 4 -> "太阳"
             modeNow == 5 -> "月亮"
