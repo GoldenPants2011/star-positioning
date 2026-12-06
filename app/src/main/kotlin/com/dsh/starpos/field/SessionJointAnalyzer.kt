@@ -314,10 +314,11 @@ object SessionJointAnalyzer {
             val gast = SkyContext.at(meta.wallClockUtcMs).gast
             // 站心月亮方向：地心矢量减去观测者地心矢量（约 1° 视差，旧实现漏了）
             val rEarthKm = 6378.137
-            val observer = V.scale(V.fromRaDec(gast, Math.toRadians(truth.first)), rEarthKm)
+            val lst = gast + Math.toRadians(truth.second)
+            val observer = V.scale(V.fromRaDec(lst, Math.toRadians(truth.first)), rEarthKm)
             val moonGeo = V.scale(V.fromRaDec(moon.raRad, moon.decRad), moon.distanceKm)
             val uIcr = V.unit(V.sub(moonGeo, observer))
-            val upIcr = V.fromRaDec(gast, Math.toRadians(truth.first))
+            val upIcr = V.fromRaDec(lst, Math.toRadians(truth.first))
             val c1 = uCam
             val c2 = V.unit(V.sub(up, V.scale(c1, V.dot(up, c1))))
             val c3 = V.cross(c1, c2)
