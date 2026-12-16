@@ -21,6 +21,8 @@ class StarVertical(
     val dtRad: DoubleArray,
     val note: String = "",
     val source: String = "file",
+    /** 生成该星垂时对应的外参矩阵指纹；空 = 旧文件，不做兼容性校验。 */
+    val extrinsicFingerprint: String = "",
 ) {
     val magnitudeDeg: Double get() = Math.toDegrees(sqrt(dtRad[0] * dtRad[0] + dtRad[1] * dtRad[1] + dtRad[2] * dtRad[2]))
 
@@ -41,7 +43,7 @@ class StarVertical(
         return V.unit(matVec(e, rotated))
     }
 
-    fun toJson(): String = """{"dt_deg":[${Math.toDegrees(dtRad[0])},${Math.toDegrees(dtRad[1])},${Math.toDegrees(dtRad[2])}],"note":"$note","source":"$source"}"""
+    fun toJson(): String = """{"dt_deg":[${Math.toDegrees(dtRad[0])},${Math.toDegrees(dtRad[1])},${Math.toDegrees(dtRad[2])}],"note":"$note","source":"$source","extrinsic_fingerprint":"$extrinsicFingerprint"}"""
 
     companion object {
         /**
@@ -64,6 +66,7 @@ class StarVertical(
                 StarVertical(
                     doubleArrayOf(Math.toRadians(deg[0]), Math.toRadians(deg[1]), Math.toRadians(deg[2])),
                     m.str("note", ""), m.str("source", "file"),
+                    m.str("extrinsic_fingerprint", ""),
                 )
             }.getOrNull()
         }

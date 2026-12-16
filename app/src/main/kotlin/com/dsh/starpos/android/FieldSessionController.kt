@@ -109,6 +109,11 @@ class FieldSessionController(private val context: Context) {
         val gnssSatellites: Int = 0,
         val gnssLastFixText: String = "尚未定位",
         val gnssReady: Boolean = false,
+        /** 使用时的 GNSS 完整性：OK / WEAK / JAMMING_SUSPECT / SPOOFING_SUSPECT / DENIED / NO_FIX / NETWORK_ONLY */
+        val gnssIntegrityLevel: String = "UNKNOWN",
+        val gnssIntegrityLabel: String = "GNSS 未检测",
+        val gnssIntegrityDetail: String = "等待 GNSS 监听",
+        val gnssMeanCn0: Double = 0.0,
         val imuHz: Double = 0.0,
         val qualities: List<Quality> = emptyList(),
         val bundleDir: File? = null,
@@ -441,6 +446,9 @@ class FieldSessionController(private val context: Context) {
                 gnssProviderEnabled = rec.providerEnabled,
                 gnssReady = false,
                 gnssLastFixText = "未授予定位权限",
+                gnssIntegrityLevel = "DENIED",
+                gnssIntegrityLabel = "GNSS 被拒止",
+                gnssIntegrityDetail = "未授予定位权限",
             )
             return
         }
@@ -457,12 +465,17 @@ class FieldSessionController(private val context: Context) {
                     } ?: "尚未定位"
                     else -> "%.1f s 前 ±%.0f m（%s）".format(age, best?.accuracyM ?: -1.0, best?.provider ?: "-")
                 }
+                val integrity = rec.integrity()
                 _state.value = _state.value.copy(
                     gnssPermission = rec.permissionLabel,
                     gnssProviderEnabled = rec.providerEnabled,
                     gnssSatellites = rec.satellitesUsed,
                     gnssLastFixText = text,
                     gnssReady = rec.hasRecentFix,
+                    gnssIntegrityLevel = integrity.level,
+                    gnssIntegrityLabel = integrity.label,
+                    gnssIntegrityDetail = integrity.detail,
+                    gnssMeanCn0 = integrity.meanCn0DbHz,
                 )
                 delay(1_000)
             }
@@ -965,6 +978,11 @@ class FieldSessionController(private val context: Context) {
             _state.value = _state.value.copy(calibLock = false)
         }
         scope.launch {
+            // 采集时的时间修正：NTP offset 只作用于墙钟→UTC 的映射，不碰 GNSS 真值。
+            val utcOffsetMs = clock?.utcOffsetMs ?: 0L
+            val utcUncertaintyMs = clock?.utcOffsetUncertaintyMs
+                ?: (clock?.clockUncertaintyMs ?: 30_000.0)
+            val timeSource = if (clock?.lastSyncUtcMs != null) "ntp" else "system"
             var cam: StarCamera? = null
             var imuRec: ImuRecorder? = null
             try {
@@ -1055,10 +1073,18 @@ class FieldSessionController(private val context: Context) {
 
                     _state.value = _state.value.copy(
                         phase = "CAPTURING",
-                        message = if (gnssRec.liveFixCount > 0) {
-                            "已获得 GNSS 定位（±%.0f m），稳定 2 秒后开始曝光…".format(gnssRec.bestLive()?.accuracyM ?: -1.0)
-                        } else {
-                            "⚠ 暂无 GNSS 定位（仍继续采集），稳定 2 秒后开始曝光…"
+                        message = run {
+                            val integ = gnssRec.integrity()
+                            when {
+                                integ.isSuspect ->
+                                    "⚠ GNSS ${integ.label}：${integ.detail}；继续采集，但真值可能不可信…"
+                                integ.level == "NETWORK_ONLY" ->
+                                    "⚠ 仅网络定位（不是 GNSS 真值）；继续采集，不写入 GNSS 真值…"
+                                gnssRec.liveFixCount > 0 ->
+                                    "已获得 GNSS 定位（±%.0f m），稳定 2 秒后开始曝光…".format(gnssRec.bestLive()?.accuracyM ?: -1.0)
+                                else ->
+                                    "⚠ 暂无 GNSS 定位（仍继续采集），稳定 2 秒后开始曝光…"
+                            }
                         },
                         caps = caps,
                         intrinsics = intrinsics,
@@ -1144,11 +1170,20 @@ class FieldSessionController(private val context: Context) {
                             maxResidualArcsec = max(60.0, 2.0 * 206264.8 / lc.fx),
                         ).also { liveSolver = it }
                     }
+                    val anchorElapsedNs = android.os.SystemClock.elapsedRealtimeNanos()
+                    val anchorWallMs = System.currentTimeMillis()
+                    val sensorNs = frame.sensorTimestampNs
+                    val exposureStartUtc = if (sensorNs > 0L && anchorElapsedNs >= sensorNs) {
+                        anchorWallMs + utcOffsetMs - (anchorElapsedNs - sensorNs) / 1_000_000L
+                    } else {
+                        anchorWallMs + utcOffsetMs
+                    }
+                    val exposureMidUtc = exposureStartUtc + frame.exposureNs / 2_000_000L
                     val meta = FrameMeta(
                         index = i,
-                        sensorTimestampNs = frame.sensorTimestampNs,
-                        elapsedRealtimeNs = android.os.SystemClock.elapsedRealtimeNanos(),
-                        wallClockUtcMs = System.currentTimeMillis(),
+                        sensorTimestampNs = sensorNs,
+                        elapsedRealtimeNs = anchorElapsedNs,
+                        wallClockUtcMs = anchorWallMs,
                         exposureNs = frame.exposureNs,
                         iso = frame.iso,
                         focalLengthMm = frame.focalLengthMm,
@@ -1161,6 +1196,11 @@ class FieldSessionController(private val context: Context) {
                         oisEnabled = frame.oisEnabled,
                         awbMode = frame.awbMode,
                         frameDurationNs = frame.frameDurationNs,
+                        utcExposureStartMs = exposureStartUtc,
+                        utcExposureMidMs = exposureMidUtc,
+                        utcOffsetMs = utcOffsetMs,
+                        utcUncertaintyMs = utcUncertaintyMs,
+                        timeSource = timeSource,
                     )
                     writer.writeFrame(meta, frame.pixels16, frame.pixels8)
                     metas.add(meta)
@@ -1316,7 +1356,8 @@ class FieldSessionController(private val context: Context) {
                 writer.writeLastKnown(gnssRec.lastKnown)
                 writer.writeNotes(spec.note)
 
-                val truthRow = gnssRec.bestLive()
+                // 网络定位不是 GNSS 真值；只把本次 GPS/GNSS 实时定位写进包内真值。
+                val truthRow = gnssRec.bestLive()?.takeIf { it.trusted }
                 val manifest = SessionManifest(
                     sessionId = dir.name,
                     createdAtUtcMs = System.currentTimeMillis(),
@@ -1357,6 +1398,9 @@ class FieldSessionController(private val context: Context) {
                             "accuracy_m" to (truthRow?.accuracyM ?: -1.0),
                             "provider" to (truthRow?.provider ?: ""),
                             "has_truth" to (truthRow != null),
+                            "integrity" to runCatching { gnssRec.integrity().level }.getOrDefault("UNKNOWN"),
+                            "integrity_text" to runCatching { gnssRec.integrity().detail }.getOrDefault(""),
+                            "mean_cn0_db_hz" to runCatching { gnssRec.integrity().meanCn0DbHz }.getOrDefault(0.0),
                         ),
                     ),
                     clock = linkedMapOf(
@@ -1404,16 +1448,11 @@ class FieldSessionController(private val context: Context) {
                         // 2026-11-20 实测：几何退化的包解出 7.98°，若直接写入会让定位误差从 8–65 km 恶化到 500+ km。
                         val cfg = est.config
                         val cur = com.dsh.starpos.field.ExtrinsicConfig.load(context)
-                        val diffDeg = if (cur != null) {
-                            val d = com.dsh.starpos.astro.HandEye.rotationVector(
-                                com.dsh.starpos.astro.Rodrigues.exp(
-                                    cfg.rx - cur.rx, cfg.ry - cur.ry, cfg.rz - cur.rz,
-                                ),
-                            )
-                            Math.toDegrees(com.dsh.starpos.astro.V.norm(d))
-                        } else 0.0
+                        // 门闸用完整矩阵作用到相机方向上的最大差，而不是 rx/ry/rz 的差。
+                        // 当前配置带 m 时，rx 差可能只有 2–3°，实际映射差可达 6°。
+                        val diffDeg = cfg.maxMappingDiffDeg(cur)
                         if (cur != null && diffDeg > 3.0) {
-                            extrinsicMsg = ("解出 %.2f°，与现有 %.2f° 相差 %.1f° → **未写入**（差异过大，需人工核对）")
+                            extrinsicMsg = ("解出 %.2f°，与现有 %.2f° 的天顶映射相差 %.1f° → **未写入**（差异过大，需人工核对）")
                                 .format(cfg.angleDeg, cur.angleDeg, diffDeg)
                             _state.value = _state.value.copy(
                                 calibrationResult = extrinsicMsg + "\n\n下一步：确认三脚架稳定、每帧转 5–15°、8 帧覆盖左右/俯仰/滚转；" +
@@ -1423,13 +1462,17 @@ class FieldSessionController(private val context: Context) {
                         } else {
                             val f = File(context.filesDir, com.dsh.starpos.field.ExtrinsicConfig.FILE)
                             runCatching { f.writeText(cfg.toJson()) }
+                            val starVerticalInvalidated = DeviceParams.invalidateStarVerticalAfterExtrinsic(context)
                             _state.value = _state.value.copy(
                                 extrinsicText = "已标定（%.2f°，%s）".format(cfg.angleDeg, cfg.source),
                             )
-                            extrinsicMsg = est.message
+                            extrinsicMsg = est.message + if (starVerticalInvalidated) {
+                                "\n外参已变化：旧星垂已备份并移除，需重新标定星垂。"
+                            } else ""
                             _state.value = _state.value.copy(
                                 calibrationResult = ("外参标定通过：%.2f°，%d 个帧对，已写入（离线计算，无需网络/GNSS）。")
-                                    .format(cfg.angleDeg, est.pairsUsed),
+                                    .format(cfg.angleDeg, est.pairsUsed) +
+                                    if (starVerticalInvalidated) "\n旧星垂已失效，请到「标定 → 星垂修正」重拟。" else "",
                                 calibrationOk = true,
                             )
                         }
@@ -1597,9 +1640,6 @@ class FieldSessionController(private val context: Context) {
         scope.cancel()
     }
 }
-
-
-
 
 
 

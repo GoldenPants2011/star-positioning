@@ -5478,3 +5478,105 @@ r_pred = u_direct − 2(u_direct·n)n            // 应在水平面下方
 - 结论：12 月数据内部自洽，但 11 月与 12 月不能混用同一套外参/星垂；手机配置暂保持 3.99°/5.68°，
   待用 12 月同支架、多朝向星光包重做后再更换。温度回暖可能是 IMU/安装状态变化的线索，但不足以单独解释 2.6° 差异。
 - 修正实验性 HDR 行星三体的站心天顶：`LST = GAST + 经度`，此前漏加经度。
+
+
+## 160. 标定页新增星垂导入/自评估/拟合（0.9.95）
+
+- 标定面板新增「④ 星垂修正」：
+  - 导入 `star-vertical.json`，写私有 `filesDir/star-vertical.json`（旧文件备份 `.bak`）；
+  - 扫描本机 `star-` 前缀星光包，比较“当前星垂 / 不修正”的 GNSS 真值误差；
+  - 用星图天顶 vs IMU 天顶拟合设备系 dt，并写回私有配置。
+- 首次安装仍是零值置零（不自动评估）；本功能给用户提供离线导入/评估/拟合入口。
+
+
+## 161. NTP/曝光时间写入帧时间（0.9.96）
+
+- `ClockStatus` 增加 `utcOffsetMs` / `utcOffsetUncertaintyMs`；用最后一次 NTP 对时 + elapsedRealtime 外推当前 true UTC − 墙钟偏移。
+- 采集帧新增：
+  - `utc_exposure_start_ms`：由 sensorTimestampNs、采集锚点、NTP offset 计算；
+  - `utc_exposure_mid_ms`：曝光中点 UTC；
+  - `utc_offset_ms` / `utc_uncertainty_ms` / `time_source`。
+- `FrameMeta.utcMs` 优先使用修正后的曝光中点；旧包没有字段时回退 `wall_clock_utc_ms`。
+- `FieldAnalyzer`、`SessionJointAnalyzer`、`StarVerticalTool` 的星历/GAST/两体/日月中子统一改用 `utcMs`。
+- NTP offset 不写入 GNSS 真值；GNSS 时间仍是独立 UTC。
+- 旧包保持向后兼容；未对时包仍用系统时间并记录不确定度。
+
+
+## 162. GNSS 干扰/拒止完整性判断（0.9.97）
+
+- `GnssRecorder.Integrity`：使用时的轻量判断，不改变定位算法：
+  - 无权限 / GPS 关闭 → DENIED；
+  - 可见/在用卫星但长时间无定位 → JAMMING_SUSPECT；
+  - 仅网络定位 → NETWORK_ONLY；
+  - 卫星数少/精度差 → WEAK；
+  - GPS 连续点速度异常 → SPOOFING_SUSPECT；
+  - C/N0 均值低或相对近期中位骤降 >8 dB → JAMMING_SUSPECT；
+  - 正常 → OK。
+- 预检页顶部与「GNSS 真值」面板显示完整性标签/详情；
+- 采集 manifest 的 `capture.gnss` 记录 `integrity / integrity_text / mean_cn0_db_hz`。
+- 只作提示，不阻止采集；GNSS 真值仍只来自本次实时定位。
+
+## 163. 外参表示统一 / 矩阵门闸 / 星垂联动失效（0.9.98）
+
+- `ExtrinsicConfig`：
+  - 新增 `matrix()`、`maxMappingDiffDeg()`、`relativeRotationDeg()`、`fingerprint()`；
+  - `angleDeg` 改为矩阵正交化后的真实旋转角，不再用 `trace/3`；
+  - 当前配置显示约 **5.67°**（旧 3.99°、trace 4.89°、rx 模长 5.64° 是三种不同口径）。
+- 自动外参写入门闸：
+  - 不再比较 `rx/ry/rz`；
+  - 改为 `cfg.maxMappingDiffDeg(cur)`，当前 3.99° 与手眼 1.37° 约 **6.73°**，>3° 不写。
+- 星垂与外参联动：
+  - `StarVertical` 增加 `extrinsic_fingerprint`；
+  - 星垂工具写入时绑定当前外参矩阵指纹；
+  - `DeviceParams.starVertical()` 发现指纹不匹配时拒绝使用；
+  - 自动写入新外参时把旧 `star-vertical.json` 备份并移除，强制重新标定星垂。
+- 当前旧星垂文件没有指纹，仍向后兼容；下次重拟后开始绑定。
+
+## 164. 全局复盘与融合/GNSS 真值一致性修复（0.9.99）
+
+- 新增 `docs/architecture-and-solving-flows.md`：全局模块结构、采集到结果全链路、各解算分支、标定链、时间/GNSS、审计与风险。
+- 星光多帧融合补一致性：
+  - 使用 manifest bias/map；
+  - 逐帧解算传折射用 upCam；
+  - 融合位置使用星垂修正后的 up；
+  - 12 月纯星空包融合误差 267 km → 36.4 km（逐帧中位仍 ~51 km）。
+- GNSS 真值收紧：
+  - capture 只写 GPS/GNSS 定位为真值，网络定位不写；
+  - `FieldAnalyzer.pickTruth` 排除 network / last-known；
+  - `SessionJointAnalyzer` / `StarVerticalTool` 只取 GPS（或 synthetic 测试数据）。
+- 保持未变：外参/星垂设备参数未改；1.37° 手眼候选仍未写入。
+
+## 165. 星垂自动评估 / 安全自动写入 / 手动强制写入（0.9.100）
+
+- 打开「标定 → ④ 星垂修正」即自动评估最新星光包（不必先点按钮）；
+- 选择多个包后：
+  - 「自动评估并写入」：评估当前 vs 数据集拟合，安全闸通过才自动写入；
+  - 「强制写入（绕过安全闸）」：二次确认后绕过帧数/会话/RMS/改善门闸，仍拒绝 >15° 病态解；
+- 安全闸：
+  - ≥8 帧、≥2 会话；
+  - 星图天顶 RMS ≤1°；
+  - 优于当前星垂；
+  - 总修正 ≤15°；
+- 评估输出明确数据来源、当前星垂、数据包拟合值、安全闸原因和动作；
+- 调用验证：
+  - 星光逐帧 / 融合使用星垂；
+  - 日月、两体、水镜不使用；
+  - `StarVerticalApplyTest`：5 个星光会话修正前平均 85.4 km → 59.9 km；太阳会话 findings 完全一致。
+
+## 166. 1.37° 手眼自举复跑 + 合成校准沙盘（0.9.101）
+
+- `ExtrinsicBootstrapTest` 复跑 12 月 7 日 `ext-032514`：
+  - 全部 7 对 1.372°（与原 ExtrinsicEstimator 一致）；
+  - 留一 1.177–1.482°，中位 1.381°；
+  - 全部 5 对子集 1.086–1.852°（中位 1.468°）；
+  - 全部 4 对子集 1.069–2.061°（中位 1.476°）；
+  - 前半 3 对 2.811°，后半 4 对 1.183°；前段组合把解拉高。
+  - 结论：1.37° 对帧对选择并非完全稳定，但没有子集接近 3.99°；仍需纪元/温度解释。
+- `SyntheticSession.build` 支持注入已知外参 + 星垂（默认 null 不影响旧行为）；
+- 新增 `SyntheticCalibrationSandboxTest`：
+  - 注入已知外参/星垂后，逐帧误差约 40 km，融合 0.3 km；不修正约 184 km；
+  - 网络/last-known GNSS 不能作真值；
+  - 帧时间优先 `utcExposureMidMs`；
+  - 星垂安全闸 / 矩阵映射门闸纯逻辑。
+- 顺带修正：`GnssRow.trusted` 排除 `gps:last-known`，capture 真值改用 `trusted`。
+- 全量单测通过（63 个测试类，0 失败）。
