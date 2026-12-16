@@ -121,7 +121,7 @@ object SessionJointAnalyzer {
                             "该包是标定包（${noteText}），不能当星光定位数据使用",
                         )
                     }
-                    val truth = reader.readGnss().let { g ->
+                    val truth = reader.readGnss().filter { it.trusted }.let { g ->
                         if (g.isEmpty()) null else Triple(g.sumOf { it.lat } / g.size, g.sumOf { it.lon } / g.size, g.sumOf { it.accuracyM } / g.size)
                     }
                     val catalog = CatalogHolder.catalog(context)
@@ -178,7 +178,7 @@ object SessionJointAnalyzer {
                 val cap = reader.manifest.capture
                 val mirrorOn = (cap["mirror_enabled"] as? Boolean) ?: false
                 val mirrorH = (cap["mirror_height_m"] as? Number)?.toDouble()
-                val gnss = reader.readGnss()
+                val gnss = reader.readGnss().filter { it.trusted }
                 val truth = if (gnss.isNotEmpty()) {
                     val n = gnss.size
                     Triple(gnss.sumOf { it.lat } / n, gnss.sumOf { it.lon } / n, gnss.sumOf { it.accuracyM } / n)
@@ -215,9 +215,9 @@ object SessionJointAnalyzer {
                                 ),
                             )
                             val ephemAlt = site?.let { st ->
-                                val ctx = SkyContext.at(meta.wallClockUtcMs)
-                                val ep = if (isSun) Moon.sunEphemerisAt(meta.wallClockUtcMs) else Moon.ephemerisAt(meta.wallClockUtcMs)
-                                Math.toDegrees(Moon.altitudeRad(st, ep, meta.wallClockUtcMs, ctx.gast))
+                                val ctx = SkyContext.at(meta.utcMs)
+                                val ep = if (isSun) Moon.sunEphemerisAt(meta.utcMs) else Moon.ephemerisAt(meta.utcMs)
+                                Math.toDegrees(Moon.altitudeRad(st, ep, meta.utcMs, ctx.gast))
                             }
                             mirrorFrames.add(
                                 MirrorFrame(
@@ -243,7 +243,7 @@ object SessionJointAnalyzer {
                     val sigma = Math.toRadians(sqrt(grav.sigmaDeg * grav.sigmaDeg + 0.05 * 0.05))
                     obs.add(
                         JointSolver.AltObs(
-                            utcMs = meta.wallClockUtcMs,
+                            utcMs = meta.utcMs,
                             body = if (isSun) JointSolver.Body.SUN else JointSolver.Body.MOON,
                             bodyName = if (isSun) "太阳" else "月亮",
                             apparentAltRad = alt,
@@ -310,8 +310,8 @@ object SessionJointAnalyzer {
             if (!grav.valid) continue
             val up = V.unit(grav.upCam)
             val uCam = V.unit(cam.unproject(fit.cx, fit.cy))
-            val moon = Moon.ephemerisAt(meta.wallClockUtcMs)
-            val gast = SkyContext.at(meta.wallClockUtcMs).gast
+            val moon = Moon.ephemerisAt(meta.utcMs)
+            val gast = SkyContext.at(meta.utcMs).gast
             // 站心月亮方向：地心矢量减去观测者地心矢量（约 1° 视差，旧实现漏了）
             val rEarthKm = 6378.137
             val lst = gast + Math.toRadians(truth.second)
@@ -333,14 +333,14 @@ object SessionJointAnalyzer {
                 thresholdSigma = FieldAnalyzer.REAL_THRESHOLD_SIGMA, medianPrefilter = false,
             )
             val obs = ArrayList<TwoBody.Obs>()
-            obs.add(TwoBody.Obs(meta.wallClockUtcMs, gast, moon.raRad, moon.decRad, moon.distanceKm, uCam, 0.05))
+            obs.add(TwoBody.Obs(meta.utcMs, gast, moon.raRad, moon.decRad, moon.distanceKm, uCam, 0.05))
             for (body in listOf(Planets.Body.MARS, Planets.Body.JUPITER)) {
-                val ep = Planets.geocentric(body, meta.wallClockUtcMs)
+                val ep = Planets.geocentric(body, meta.utcMs)
                 val pix = cam.project(apply(invR, V.fromRaDec(ep.raRad, ep.decRad))) ?: continue
                 val cand = det.detections.minByOrNull { d -> Math.hypot(d.x - pix[0], d.y - pix[1]) } ?: continue
                 val dist = Math.hypot(cand.x - pix[0], cand.y - pix[1])
                 if (dist < maxOf(60.0, f.width * 0.04) && cand.flux > 0.0) {
-                    obs.add(TwoBody.Obs(meta.wallClockUtcMs, gast, ep.raRad, ep.decRad, ep.distanceKm,
+                    obs.add(TwoBody.Obs(meta.utcMs, gast, ep.raRad, ep.decRad, ep.distanceKm,
                         V.unit(cam.unproject(cand.x, cand.y)), 0.10))
                 }
             }

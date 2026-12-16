@@ -163,7 +163,7 @@ object FieldAnalyzer {
             val starMinMatched = if (starParams.isWide(camera)) 4 else 5
             fun starCandidates(dets: List<com.dsh.starpos.astro.Detection>) =
                 dets.filter { starParams.accept(it, camera) }
-            val context = SkyContext.at(meta.wallClockUtcMs)
+            val context = SkyContext.at(meta.utcMs)
             var detection = FrameAnalyzer.analyze(
                 loaded.luminance, loaded.width, loaded.height,
                 thresholdSigma = REAL_THRESHOLD_SIGMA, medianPrefilter = false,
@@ -338,6 +338,10 @@ object FieldAnalyzer {
                     if (frames.none { it.index == meta.index && it.reason == null && it.matched >= 5 }) continue
                     val camera = intrinsics.toCameraIntrinsics(loaded.width, loaded.height)
                     val solver = solverFor(loaded.width, loaded.height)
+                    val frameGravity = gravityAt(
+                        imu, meta, manifest.camera?.sensorOrientation ?: 90,
+                        extrinsic = extrinsic, accelBias = accelBiasEff, accelMap = accelMapEff,
+                    )
                     val det = FrameAnalyzer.analyze(
                         loaded.luminance, loaded.width, loaded.height,
                         thresholdSigma = REAL_THRESHOLD_SIGMA, medianPrefilter = false,
@@ -347,6 +351,7 @@ object FieldAnalyzer {
                             det.detections.filter { com.dsh.starpos.astro.StarSolveParams.accept(it, camera) },
                             maxImageStars = com.dsh.starpos.astro.StarSolveParams.maxImageStars(camera),
                             matchToleranceDeg = com.dsh.starpos.astro.StarSolveParams.matchToleranceDeg(camera),
+                            upCam = if (frameGravity.valid) frameGravity.upCam else null,
                         )
                     }.getOrNull() ?: continue
                     val minMatched = if (com.dsh.starpos.astro.StarSolveParams.isWide(camera)) 4 else 5
@@ -361,12 +366,18 @@ object FieldAnalyzer {
                     if (fused != null) {
                         val firstMeta = usedMetas.first()
                         val g = gravityAt(
-                            imu, firstMeta, manifest.camera?.sensorOrientation ?: 90, extrinsic = extrinsic,
+                            imu, firstMeta, manifest.camera?.sensorOrientation ?: 90,
+                            extrinsic = extrinsic, accelBias = accelBiasEff, accelMap = accelMapEff,
                         )
-                        val ctx = SkyContext.at(firstMeta.wallClockUtcMs)
+                        val ctx = SkyContext.at(firstMeta.utcMs)
                         if (g.valid) {
+                            val upForPos = if (starVertical != null) {
+                                starVertical.correctUp(
+                                    g.upCam, extrinsic, manifest.camera?.sensorOrientation ?: 90,
+                                )
+                            } else g.upCam
                             val pos = PositionSolver.solve(
-                                fused, g.upCam, ctx, g.sigmaDeg,
+                                fused, upForPos, ctx, g.sigmaDeg,
                                 Math.toRadians(0.05), 0.005,
                             )
                             val fx = pos.fix
@@ -399,7 +410,7 @@ object FieldAnalyzer {
             }
             for (meta in if (truth != null) reader.frameMetas() else emptyList()) {
                 val loaded = runCatching { reader.loadFrame(meta.index) }.getOrNull() ?: continue
-                val sun = runCatching { com.dsh.starpos.astro.Moon.sunEphemerisAt(meta.wallClockUtcMs) }.getOrNull() ?: continue
+                val sun = runCatching { com.dsh.starpos.astro.Moon.sunEphemerisAt(meta.utcMs) }.getOrNull() ?: continue
                 val peak = detectSunPeak(loaded.luminance, loaded.width, loaded.height) ?: continue
                 val cam = intrinsics.toCameraIntrinsics(loaded.width, loaded.height)
                 // 太阳半径 696,340 km；不能用 Ephemeris.angularRadiusRad（那是按月球半径算的）
@@ -417,11 +428,11 @@ object FieldAnalyzer {
                     .coerceIn(-1.0, 1.0)
                 val altApp = Math.PI / 2 - Math.acos(cosZ)
                 val altTrue = altApp - com.dsh.starpos.astro.Moon.refractionRad(altApp)
-                val gast = SkyContext.at(meta.wallClockUtcMs).gast
+                val gast = SkyContext.at(meta.utcMs).gast
                 val truthRow = truth ?: continue
                 val expAlt = com.dsh.starpos.astro.Moon.altitudeRad(
                     com.dsh.starpos.astro.Moon.Site(Math.toRadians(truthRow.lat), Math.toRadians(truthRow.lon)),
-                    sun, meta.wallClockUtcMs, gast,
+                    sun, meta.utcMs, gast,
                 )
                 if (Math.toDegrees(expAlt) < 0.5) continue   // 太阳在地平线以下：不可能是太阳
                 val rd = Math.toDegrees(altTrue - expAlt)
@@ -438,7 +449,7 @@ object FieldAnalyzer {
                 )
                 sunSights.add(
                     com.dsh.starpos.astro.Moon.Sight(
-                        utcMillis = meta.wallClockUtcMs, gast = gast, altRad = altTrue,
+                        utcMillis = meta.utcMs, gast = gast, altRad = altTrue,
                         sigmaDeg = Math.max(0.15, g.sigmaDeg),
                         raRad = sun.raRad, decRad = sun.decRad, distanceKm = sun.distanceKm,
                     ),
@@ -485,7 +496,7 @@ object FieldAnalyzer {
                 if (meta.index in sunFrames) continue   // 该帧拍到的是太阳，不做月面拟合
                 val loaded = runCatching { reader.loadFrame(meta.index) }.getOrNull() ?: continue
                 val ephem = runCatching {
-                    com.dsh.starpos.astro.Moon.ephemerisAt(meta.wallClockUtcMs)
+                    com.dsh.starpos.astro.Moon.ephemerisAt(meta.utcMs)
                 }.getOrNull() ?: continue
                 val fit = com.dsh.starpos.astro.Moon.fitDisk(
                     loaded.luminance, loaded.width, loaded.height,
@@ -512,11 +523,11 @@ object FieldAnalyzer {
                 val altApp = Math.PI / 2 - Math.acos(cosZ)
                 val altTrue = altApp - com.dsh.starpos.astro.Moon.refractionRad(altApp)
                 moonFrames++
-                val gast = SkyContext.at(meta.wallClockUtcMs).gast
+                val gast = SkyContext.at(meta.utcMs).gast
                 val expAlt = if (truth != null) {
                     com.dsh.starpos.astro.Moon.altitudeRad(
                         com.dsh.starpos.astro.Moon.Site(Math.toRadians(truth.lat), Math.toRadians(truth.lon)),
-                        ephem, meta.wallClockUtcMs, gast,
+                        ephem, meta.utcMs, gast,
                     )
                 } else Double.NaN
                 val rd = Math.toDegrees(altTrue - expAlt)
@@ -529,7 +540,7 @@ object FieldAnalyzer {
                 )
                 moonSights.add(
                     com.dsh.starpos.astro.Moon.Sight(
-                        utcMillis = meta.wallClockUtcMs, gast = gast, altRad = altTrue,
+                        utcMillis = meta.utcMs, gast = gast, altRad = altTrue,
                         sigmaDeg = Math.max(0.15, g.sigmaDeg),
                         raRad = ephem.raRad, decRad = ephem.decRad, distanceKm = ephem.distanceKm,
                     ),
@@ -577,7 +588,7 @@ object FieldAnalyzer {
             for (meta in reader.frameMetas()) {
                 val loaded = runCatching { reader.loadFrame(meta.index) }.getOrNull() ?: continue
                 val cam = intrinsics.toCameraIntrinsics(loaded.width, loaded.height)
-                val moon = runCatching { com.dsh.starpos.astro.Moon.ephemerisAt(meta.wallClockUtcMs) }.getOrNull() ?: continue
+                val moon = runCatching { com.dsh.starpos.astro.Moon.ephemerisAt(meta.utcMs) }.getOrNull() ?: continue
                 val fit = com.dsh.starpos.astro.Moon.fitDisk(
                     loaded.luminance, loaded.width, loaded.height,
                     minAreaPx = Math.max(32, loaded.width * loaded.height / 20000), minRadiusPx = 2.5,
@@ -586,7 +597,7 @@ object FieldAnalyzer {
                 if (g.sigmaDeg > 5.0) continue
                 val up = com.dsh.starpos.astro.V.unit(g.upCam)
                 val moonDir = com.dsh.starpos.astro.V.unit(cam.unproject(fit.cx, fit.cy))
-                val gast = SkyContext.at(meta.wallClockUtcMs).gast
+                val gast = SkyContext.at(meta.utcMs).gast
                 // 画面中值/噪声（用中位绝对偏差）
                 val sortedPix = loaded.luminance.copyOf(); sortedPix.sort()
                 val med = sortedPix[sortedPix.size / 2]
@@ -594,7 +605,7 @@ object FieldAnalyzer {
                 for (v in sortedPix) madSum += Math.abs(v - med)
                 val pixSigma = (madSum / sortedPix.size * 1.4826).toFloat()
                 for (body in if (truth != null) planets else emptyList()) {
-                    val ep = runCatching { com.dsh.starpos.astro.Planets.geocentric(body, meta.wallClockUtcMs) }.getOrNull() ?: continue
+                    val ep = runCatching { com.dsh.starpos.astro.Planets.geocentric(body, meta.utcMs) }.getOrNull() ?: continue
                     val sepDeg = Math.toDegrees(
                         com.dsh.starpos.astro.V.angle(
                             com.dsh.starpos.astro.V.fromRaDec(moon.raRad, moon.decRad),
@@ -610,12 +621,12 @@ object FieldAnalyzer {
                         Math.toRadians(truth!!.lat), Math.toRadians(truth!!.lon),
                     )
                     val planetAlt = Math.toDegrees(
-                        com.dsh.starpos.astro.Moon.altitudeRad(site, ep, meta.wallClockUtcMs, gast),
+                        com.dsh.starpos.astro.Moon.altitudeRad(site, ep, meta.utcMs, gast),
                     )
                     if (planetAlt < 3.0) continue
                     // IMU 抬升/倾斜偏差：用"实测月亮高度 − 星历月亮高度"修正行星预测高度
                     val moonExpAlt = Math.toDegrees(
-                        com.dsh.starpos.astro.Moon.altitudeRad(site, moon, meta.wallClockUtcMs, gast),
+                        com.dsh.starpos.astro.Moon.altitudeRad(site, moon, meta.utcMs, gast),
                     )
                     val satAltMeas = Math.toRadians(planetAlt) + Math.toRadians(moonAlt - moonExpAlt)
                     val sinA = Math.sin(satAltMeas)
@@ -663,12 +674,12 @@ object FieldAnalyzer {
                         pairFrames++
                         obsList.add(
                             com.dsh.starpos.astro.TwoBody.Obs(
-                                meta.wallClockUtcMs, gast, moon.raRad, moon.decRad, moon.distanceKm, moonDir, 0.15,
+                                meta.utcMs, gast, moon.raRad, moon.decRad, moon.distanceKm, moonDir, 0.15,
                             ),
                         )
                         obsList.add(
                             com.dsh.starpos.astro.TwoBody.Obs(
-                                meta.wallClockUtcMs, gast, ep.raRad, ep.decRad, ep.distanceKm, bestDir, 0.3,
+                                meta.utcMs, gast, ep.raRad, ep.decRad, ep.distanceKm, bestDir, 0.3,
                             ),
                         )
                         findings.add(
@@ -720,7 +731,7 @@ object FieldAnalyzer {
                     for (m in shorts) {
                         val loaded = runCatching { reader.loadFrame(m.index) }.getOrNull() ?: continue
                         val cam = intrinsics.toCameraIntrinsics(loaded.width, loaded.height)
-                        val ep = runCatching { com.dsh.starpos.astro.Moon.ephemerisAt(m.wallClockUtcMs) }.getOrNull() ?: continue
+                        val ep = runCatching { com.dsh.starpos.astro.Moon.ephemerisAt(m.utcMs) }.getOrNull() ?: continue
                         val expectedPx = Math.tan(ep.angularRadiusRad) * cam.fx
                         val fit = com.dsh.starpos.astro.Moon.fitDisk(
                             loaded.luminance, loaded.width, loaded.height, minAreaPx = 32, minRadiusPx = 2.5,
@@ -730,7 +741,7 @@ object FieldAnalyzer {
                         if (g.sigmaDeg > 5.0) continue
                         moons.add(
                             MoonRef(
-                                m.wallClockUtcMs, SkyContext.at(m.wallClockUtcMs).gast,
+                                m.utcMs, SkyContext.at(m.utcMs).gast,
                                 com.dsh.starpos.astro.V.unit(cam.unproject(fit.cx, fit.cy)), ep,
                             ),
                         )
@@ -744,19 +755,19 @@ object FieldAnalyzer {
                         val obsX = ArrayList<com.dsh.starpos.astro.TwoBody.Obs>()
                         var crossPairs = 0
                         for (m in longs) {
-                            val near = moons.minByOrNull { kotlin.math.abs(it.utc - m.wallClockUtcMs) } ?: continue
-                            if (kotlin.math.abs(near.utc - m.wallClockUtcMs) > 15_000L) continue
+                            val near = moons.minByOrNull { kotlin.math.abs(it.utc - m.utcMs) } ?: continue
+                            if (kotlin.math.abs(near.utc - m.utcMs) > 15_000L) continue
                             val loaded = runCatching { reader.loadFrame(m.index) }.getOrNull() ?: continue
                             val cam = intrinsics.toCameraIntrinsics(loaded.width, loaded.height)
                             val g = gravityAt(imu, m, manifest.camera?.sensorOrientation ?: 90, extrinsic = extrinsic, accelBias = accelBiasEff, accelMap = accelMapEff)
                             if (g.sigmaDeg > 5.0) continue
                             val up = com.dsh.starpos.astro.V.unit(g.upCam)
-                            val gastL = SkyContext.at(m.wallClockUtcMs).gast
+                            val gastL = SkyContext.at(m.utcMs).gast
                             val det = FrameAnalyzer.analyze(
                                 loaded.luminance, loaded.width, loaded.height, thresholdSigma = 6.0,
                             )
                             for (body in planets) {
-                                val ep = runCatching { com.dsh.starpos.astro.Planets.geocentric(body, m.wallClockUtcMs) }.getOrNull() ?: continue
+                                val ep = runCatching { com.dsh.starpos.astro.Planets.geocentric(body, m.utcMs) }.getOrNull() ?: continue
                                 val sepDeg = Math.toDegrees(
                                     com.dsh.starpos.astro.V.angle(
                                         com.dsh.starpos.astro.V.fromRaDec(near.ep.raRad, near.ep.decRad),
@@ -765,7 +776,7 @@ object FieldAnalyzer {
                                 )
                                 if (sepDeg > 38.0) continue
                                 val planetAlt = Math.toDegrees(
-                                    com.dsh.starpos.astro.Moon.altitudeRad(site, ep, m.wallClockUtcMs, gastL),
+                                    com.dsh.starpos.astro.Moon.altitudeRad(site, ep, m.utcMs, gastL),
                                 )
                                 if (planetAlt < 3.0) continue
                                 var bestDir: DoubleArray? = null
@@ -789,7 +800,7 @@ object FieldAnalyzer {
                                     )
                                     obsX.add(
                                         com.dsh.starpos.astro.TwoBody.Obs(
-                                            m.wallClockUtcMs, gastL, ep.raRad, ep.decRad, ep.distanceKm, bestDir, 0.3,
+                                            m.utcMs, gastL, ep.raRad, ep.decRad, ep.distanceKm, bestDir, 0.3,
                                         ),
                                     )
                                     findings.add(
@@ -919,8 +930,9 @@ object FieldAnalyzer {
      */
     fun pickTruth(manifestTruth: GnssRow?, rows: List<GnssRow>): GnssRow? {
         fun isSeed(r: GnssRow) = r.provider.endsWith(":last-known")
-        manifestTruth?.let { if (!isSeed(it)) return it }
-        val live = rows.filter { !isSeed(it) }
+        // 网络定位/最后已知位置不能当真值；只接受 GPS/GNSS（或 synthetic 测试数据）。
+        manifestTruth?.let { if (!isSeed(it) && it.trusted) return it }
+        val live = rows.filter { !isSeed(it) && it.trusted }
         if (live.isEmpty()) return null
         return live.sortedWith(
             compareByDescending<GnssRow> { it.provider.startsWith("gps") }
@@ -1063,8 +1075,6 @@ object FieldAnalyzer {
         out.writeText(JsonText.write(map), Charsets.UTF_8)
     }
 }
-
-
 
 
 

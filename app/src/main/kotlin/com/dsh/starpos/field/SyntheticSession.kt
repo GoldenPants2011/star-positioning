@@ -40,6 +40,9 @@ object SyntheticSession {
             "android_sdk" to 0,
             "note" to "由 SyntheticSession 生成，非真机数据",
         ),
+        /** 沙盘可注入已知外参/星垂，让 IMU 真值按它们反算；默认 null 保持原始合成行为。 */
+        truthExtrinsic: ExtrinsicConfig? = null,
+        truthStarVertical: StarVertical? = null,
     ): File {
         val frame = SyntheticSky.render(catalog, scene)
         val camera = frame.camera
@@ -114,8 +117,11 @@ object SyntheticSession {
         // IMU：设备坐标系下的比力（静止时 ≈ +9.81·up_dev），采样 200 Hz
         val rnd = Random(scene.seed)
         val upCam = frame.truthUpCam
-        val camToDev = DeviceFrame.deviceToCameraRear() // 自逆
-        val upDev = apply(camToDev, upCam)
+        // 沙盘真值注入：让“IMU → 设备映射 → 外参 → 星垂”这条实际解算链
+        // 最终输出 frame.truthUpCam；默认两个参数为 null 时等价于原先生成。
+        val upDev = inverseCalibrationUp(
+            upCam, truthExtrinsic, truthStarVertical, caps.sensorOrientation,
+        )
         val helper = if (abs(upDev[2]) < 0.9) doubleArrayOf(0.0, 0.0, 1.0) else doubleArrayOf(1.0, 0.0, 0.0)
         val e1 = V.unit(V.cross(upDev, helper))
         val e2 = V.cross(upDev, e1)
@@ -151,6 +157,16 @@ object SyntheticSession {
                 "mode" to "synthetic",
                 "cloud_cover_injected" to scene.cloudCover,
                 "device_to_camera" to "diag(1,-1,-1) rear camera",
+                "synthetic_truth_extrinsic_deg" to truthExtrinsic?.let {
+                    listOf(Math.toDegrees(it.rx), Math.toDegrees(it.ry), Math.toDegrees(it.rz))
+                },
+                "synthetic_truth_star_vertical_deg" to truthStarVertical?.let {
+                    listOf(
+                        Math.toDegrees(it.dtRad[0]),
+                        Math.toDegrees(it.dtRad[1]),
+                        Math.toDegrees(it.dtRad[2]),
+                    )
+                },
             ),
             clock = linkedMapOf(
                 "auto_time" to true,
@@ -175,5 +191,71 @@ object SyntheticSession {
         if (u < 1e-12) u = 1e-12
         return sqrt(-2.0 * ln(u)) * cos(2 * PI * rnd.nextDouble())
     }
-}
 
+    private fun inverseCalibrationUp(
+        targetUp: DoubleArray,
+        ext: ExtrinsicConfig?,
+        sv: StarVertical?,
+        orientation: Int,
+    ): DoubleArray {
+        val me = ext?.matrix() ?: identity()
+        val md = DeviceFrame.cameraFromDevice(orientation)
+        var preCam = targetUp
+        if (sv != null) {
+            val e = mul(me, md)
+            val targetDev = mulVec(inv(e), targetUp)
+            val dt = sv.dtRad
+            val r = arrayOf(
+                doubleArrayOf(1.0, -dt[2], dt[1]),
+                doubleArrayOf(dt[2], 1.0, -dt[0]),
+                doubleArrayOf(-dt[1], dt[0], 1.0),
+            )
+            val preDev = mulVec(inv(r), targetDev)
+            preCam = mulVec(e, preDev)
+        }
+        val measuredCam = mulVec(inv(me), preCam)
+        return mulVec(inv(md), measuredCam)
+    }
+
+    private fun identity(): Array<DoubleArray> = arrayOf(
+        doubleArrayOf(1.0, 0.0, 0.0),
+        doubleArrayOf(0.0, 1.0, 0.0),
+        doubleArrayOf(0.0, 0.0, 1.0),
+    )
+
+    private fun mul(a: Array<DoubleArray>, b: Array<DoubleArray>): Array<DoubleArray> {
+        val o = Array(3) { DoubleArray(3) }
+        for (i in 0..2) for (j in 0..2) for (k in 0..2) o[i][j] += a[i][k] * b[k][j]
+        return o
+    }
+
+    private fun mulVec(a: Array<DoubleArray>, v: DoubleArray): DoubleArray = doubleArrayOf(
+        a[0][0] * v[0] + a[0][1] * v[1] + a[0][2] * v[2],
+        a[1][0] * v[0] + a[1][1] * v[1] + a[1][2] * v[2],
+        a[2][0] * v[0] + a[2][1] * v[1] + a[2][2] * v[2],
+    )
+
+    private fun inv(a: Array<DoubleArray>): Array<DoubleArray> {
+        val det = a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1]) -
+            a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0]) +
+            a[0][2] * (a[1][0] * a[2][1] - a[1][1] * a[2][0])
+        val k = 1.0 / det
+        return arrayOf(
+            doubleArrayOf(
+                (a[1][1] * a[2][2] - a[1][2] * a[2][1]) * k,
+                (a[0][2] * a[2][1] - a[0][1] * a[2][2]) * k,
+                (a[0][1] * a[1][2] - a[0][2] * a[1][1]) * k,
+            ),
+            doubleArrayOf(
+                (a[1][2] * a[2][0] - a[1][0] * a[2][2]) * k,
+                (a[0][0] * a[2][2] - a[0][2] * a[2][0]) * k,
+                (a[0][2] * a[1][0] - a[0][0] * a[1][2]) * k,
+            ),
+            doubleArrayOf(
+                (a[1][0] * a[2][1] - a[1][1] * a[2][0]) * k,
+                (a[0][1] * a[2][0] - a[0][0] * a[2][1]) * k,
+                (a[0][0] * a[1][1] - a[0][1] * a[1][0]) * k,
+            ),
+        )
+    }
+}

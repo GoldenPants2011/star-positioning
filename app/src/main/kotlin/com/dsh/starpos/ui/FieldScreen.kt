@@ -54,6 +54,11 @@ import kotlinx.coroutines.launch
 import com.dsh.starpos.android.ImuBiasCalibrator
 import com.dsh.starpos.android.AccelBiasStore
 import com.dsh.starpos.field.AccelBiasCalibration
+import com.dsh.starpos.field.StarVertical
+import com.dsh.starpos.android.StarVerticalTool
+import com.dsh.starpos.android.DeviceParams
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 // 语义色跟随全 App 主题/色觉辅助（getter 每次读取当前调色板）
 private val FieldAccent: Color get() = AppAccent
@@ -107,6 +112,88 @@ fun FieldScreen(onOpenCleanup: (() -> Unit)? = null) {
     var biasPhase by remember { mutableStateOf("place") }
     var biasMsg by remember { mutableStateOf("") }
     var biasResult by remember { mutableStateOf<AccelBiasCalibration.Result?>(null) }
+    // ---- 星垂修正：导入 / 自评估 / 拟合 ----
+    var showStarVertical by remember { mutableStateOf(false) }
+    val svScope = rememberCoroutineScope()
+    var svBusy by remember { mutableStateOf(false) }
+    var svMsg by remember { mutableStateOf("") }
+    var svEval by remember { mutableStateOf("") }
+    var svPackages by remember { mutableStateOf<List<File>>(emptyList()) }
+    var svLoading by remember { mutableStateOf(false) }
+    var svSelected by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var svFit by remember { mutableStateOf<StarVerticalTool.Fit?>(null) }
+    var svForceConfirm by remember { mutableStateOf(false) }
+
+    suspend fun runStarVerticalAuto(force: Boolean, packages: List<File>) {
+        if (packages.isEmpty()) {
+            svEval = "没有选中的数据包"
+            return
+        }
+        svBusy = true
+        svMsg = ""
+        svEval = if (force) "正在强制拟合星垂（绕过安全闸）…" else "正在自动评估星垂…"
+        val res = withContext(Dispatchers.IO) {
+            runCatching { StarVerticalTool.autoEvaluateAndWrite(context, packages, force) }.getOrNull()
+        }
+        if (res == null) {
+            svEval = "自动评估失败：无法读取数据包或拟合异常"
+            svBusy = false
+            return
+        }
+        svFit = res.fit
+        svEval = res.text
+        if (res.wrote) {
+            svMsg = if (res.forced) "已手动强制写入星垂，旧值已备份" else "已自动写入星垂，旧值已备份"
+            controller.refreshPreflight(clockMonitor.status())
+        }
+        svBusy = false
+    }
+
+    LaunchedEffect(showStarVertical) {
+        if (showStarVertical) {
+            svLoading = true
+            val list = withContext(Dispatchers.IO) { StarVerticalTool.starPackages(context) }
+            svPackages = list
+            svSelected = list.take(1).map { it.name }.toSet()  // 默认只选最新包，避免一开评估就扫全部
+            svFit = null
+            svEval = ""
+            svLoading = false
+            // 打开工具即自动评估（默认最新一个包）；多包需用户勾选后点“自动评估并写入”。
+            if (list.isNotEmpty()) {
+                runStarVerticalAuto(false, list.take(1))
+            }
+        }
+    }
+    val svImportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        svScope.launch {
+            svBusy = true
+            svMsg = ""
+            val msg = withContext(Dispatchers.IO) {
+                runCatching {
+                    val text = context.contentResolver.openInputStream(uri)?.use {
+                        it.readBytes().toString(Charsets.UTF_8)
+                    } ?: error("无法读取文件")
+                    val tmp = File.createTempFile("star-vertical-import", ".json", context.cacheDir)
+                    try {
+                        tmp.writeText(text)
+                        val sv = StarVertical.load(tmp) ?: error("不是有效的星垂 JSON（需要 dt_deg 三个数）")
+                        if (sv.magnitudeDeg > 15.0) error("星垂修正 %.1f° 超过 15°，拒绝导入".format(sv.magnitudeDeg))
+                        if (!StarVerticalTool.write(context, sv)) error("写入私有目录失败")
+                    } finally {
+                        tmp.delete()
+                    }
+                    "已导入星垂：%.2f°（%s）".format(
+                        DeviceParams.starVertical(context)?.magnitudeDeg ?: 0.0,
+                        DeviceParams.starVertical(context)?.note ?: "",
+                    )
+                }.getOrElse { "导入失败：${it.message}" }
+            }
+            svMsg = msg
+            svBusy = false
+            if (!msg.startsWith("导入失败")) controller.refreshPreflight(clockMonitor.status())
+        }
+    }
     val biasMeans = remember { mutableStateListOf<DoubleArray>() }
     val biasCalibrator = remember { ImuBiasCalibrator(context) }
     val biasScope = rememberCoroutineScope()
@@ -295,7 +382,7 @@ fun FieldScreen(onOpenCleanup: (() -> Unit)? = null) {
         ) {
             listOf(
                 "预检" to (state.preflightDone && state.cameraLine.isNotBlank()),
-                "GNSS 真值" to state.gnssReady,
+                "GNSS 真值" to (state.gnssReady && state.gnssIntegrityLevel == "OK"),
                 "标定" to (state.extrinsicText.startsWith("已载入") && AccelBiasStore.load(context)?.calibrated == true),
             ).forEach { (label, ok) ->
                 Row(
@@ -317,6 +404,19 @@ fun FieldScreen(onOpenCleanup: (() -> Unit)? = null) {
             }
         }
 
+        if (state.gnssIntegrityLevel != "UNKNOWN" || state.gnssReady) {
+            val integColor = when (state.gnssIntegrityLevel) {
+                "OK" -> FieldOk
+                "JAMMING_SUSPECT", "SPOOFING_SUSPECT", "DENIED" -> FieldBad
+                "WEAK", "NO_FIX", "NETWORK_ONLY" -> FieldWarn
+                else -> Color(0xFF9AA5B8)
+            }
+            Text(
+                "GNSS：${state.gnssIntegrityLabel} · ${state.gnssIntegrityDetail}",
+                color = integColor, fontSize = 10.sp,
+                modifier = Modifier.padding(top = 6.dp),
+            )
+        }
         if (state.manualCalib) {
             val isIntr = state.calibTotal == 12
             Card(
@@ -1086,6 +1186,137 @@ fun FieldScreen(onOpenCleanup: (() -> Unit)? = null) {
                         },
                     )
                 }
+                if (showStarVertical) {
+                    val currentSv = runCatching { DeviceParams.starVertical(context) }.getOrNull()
+                    val selectedPackages = svPackages.filter { it.name in svSelected }
+                    AlertDialog(
+                        onDismissRequest = { if (!svBusy) showStarVertical = false },
+                        title = { Text("星垂修正（导入 / 自评估 / 拟合）") },
+                        text = {
+                            Column(Modifier.heightIn(max = 620.dp).verticalScroll(rememberScrollState())) {
+                                Text(
+                                    "当前：%.2f° · %s".format(
+                                        currentSv?.magnitudeDeg ?: 0.0,
+                                        currentSv?.note?.ifBlank { "无说明" } ?: "未加载（零修正）",
+                                    ),
+                                    color = if ((currentSv?.magnitudeDeg ?: 0.0) >= 0.005) FieldOk else FieldWarn,
+                                    fontSize = 12.sp,
+                                )
+                                Spacer(Modifier.height(6.dp))
+                                Text(
+                                    "打开即自动评估最新包；选择多个包后可「自动评估并写入」。" +
+                                        "安全闸：≥8帧、≥2会话、RMS≤1°、优于当前、修正≤15°；" +
+                                        "强制写入绕过统计门闸（仍需确认）。\n" +
+                                        "调用验证：星垂只作用于星光逐帧/融合；日月、两体、水镜不使用。\n" +
+                                        "写私有 star-vertical.json，旧文件自动备份为 .bak。",
+                                    color = Color(0xFF9AA5B8), fontSize = 10.sp, lineHeight = 14.sp,
+                                )
+                                Spacer(Modifier.height(8.dp))
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text("数据来源（${selectedPackages.size}/${svPackages.size}）", color = FieldAccent, fontSize = 12.sp)
+                                    Spacer(Modifier.weight(1f))
+                                    TextButton(
+                                        enabled = !svBusy && svPackages.isNotEmpty(),
+                                        onClick = {
+                                            svSelected = if (svSelected.size == svPackages.size) emptySet()
+                                            else svPackages.map { it.name }.toSet()
+                                        },
+                                    ) {
+                                        Text(
+                                            if (svSelected.size == svPackages.size) "全不选" else "全选",
+                                            color = FieldAccent, fontSize = 11.sp,
+                                        )
+                                    }
+                                }
+                                if (svLoading) {
+                                    Text("正在扫描星光包…", color = FieldWarn, fontSize = 11.sp)
+                                } else if (svPackages.isEmpty()) {
+                                    Text("没有可用星光包；请先采集或导出到 sessions。", color = FieldWarn, fontSize = 11.sp)
+                                } else {
+                                    svPackages.forEach { f ->
+                                        Row(
+                                            Modifier.fillMaxWidth()
+                                                .clickable { svSelected = if (f.name in svSelected) svSelected - f.name else svSelected + f.name }
+                                                .padding(vertical = 2.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            Checkbox(
+                                                checked = f.name in svSelected,
+                                                onCheckedChange = null,
+                                            )
+                                            Text(
+                                                f.name.removeSuffix(".zip"),
+                                                color = Color(0xFFBFD0E8), fontSize = 11.sp,
+                                                maxLines = 1,
+                                            )
+                                        }
+                                    }
+                                }
+                                Spacer(Modifier.height(8.dp))
+                                Row(Modifier.horizontalScroll(rememberScrollState())) {
+                                    TextButton(
+                                        enabled = !svBusy,
+                                        onClick = { svImportLauncher.launch(arrayOf("application/json", "text/plain", "*/*")) },
+                                    ) { Text("导入 JSON", color = FieldAccent, fontSize = 12.sp) }
+                                    TextButton(
+                                        enabled = !svBusy && selectedPackages.isNotEmpty(),
+                                        onClick = {
+                                            svScope.launch {
+                                                runStarVerticalAuto(false, selectedPackages)
+                                            }
+                                        },
+                                    ) { Text("自动评估并写入", color = FieldAccent, fontSize = 12.sp) }
+                                    TextButton(
+                                        enabled = !svBusy && selectedPackages.isNotEmpty(),
+                                        onClick = { svForceConfirm = true },
+                                    ) { Text("强制写入（绕过安全闸）", color = FieldWarn, fontSize = 12.sp) }
+                                }
+                                if (svBusy) {
+                                    Spacer(Modifier.height(6.dp))
+                                    LinearProgressIndicator(Modifier.fillMaxWidth())
+                                }
+                                if (svEval.isNotBlank()) {
+                                    Spacer(Modifier.height(8.dp))
+                                    Text(svEval, color = Color(0xFFBFD0E8), fontSize = 11.sp)
+                                }
+                                if (svMsg.isNotBlank()) {
+                                    Spacer(Modifier.height(8.dp))
+                                    Text(svMsg, color = FieldOk, fontSize = 11.sp)
+                                }
+                            }
+                        },
+                        confirmButton = {
+                            TextButton(enabled = !svBusy, onClick = { showStarVertical = false }) { Text("关闭") }
+                        },
+                    )
+                }
+                if (showStarVertical && svForceConfirm) {
+                    val forcePackages = svPackages.filter { it.name in svSelected }
+                    AlertDialog(
+                        onDismissRequest = { svForceConfirm = false },
+                        title = { Text("强制写入星垂？") },
+                        text = {
+                            Text(
+                                "将绕过“≥8帧、≥2会话、RMS≤1°、优于当前”的安全闸，直接把数据包拟合结果写入私有 star-vertical.json。\n\n" +
+                                    "数据来源：${forcePackages.joinToString("、") { it.name.removeSuffix(".zip") }}\n" +
+                                    "仍然会拒绝总修正 >15° 的病态解。旧文件会备份为 .bak。",
+                                fontSize = 11.sp,
+                            )
+                        },
+                        confirmButton = {
+                            TextButton(
+                                enabled = !svBusy,
+                                onClick = {
+                                    svForceConfirm = false
+                                    svScope.launch { runStarVerticalAuto(true, forcePackages) }
+                                },
+                            ) { Text("确认强制写入", color = FieldWarn) }
+                        },
+                        dismissButton = {
+                            TextButton(onClick = { svForceConfirm = false }) { Text("取消") }
+                        },
+                    )
+                }
                 if (showTuning) {
                     PreviewTuningDialog(
                         state = state,
@@ -1262,6 +1493,16 @@ fun FieldScreen(onOpenCleanup: (() -> Unit)? = null) {
                                 color = Color(0xFF9AA5B8), fontSize = 12.sp,
                             )
                             Text(state.gnssLastFixText, color = Color(0xFFBFD0E8), fontSize = 11.sp)
+                            val integColor = when (state.gnssIntegrityLevel) {
+                                "OK" -> FieldOk
+                                "JAMMING_SUSPECT", "SPOOFING_SUSPECT", "DENIED" -> FieldBad
+                                "WEAK", "NO_FIX", "NETWORK_ONLY" -> FieldWarn
+                                else -> Color(0xFF9AA5B8)
+                            }
+                            Text(
+                                "完整性：${state.gnssIntegrityLabel}\n${state.gnssIntegrityDetail}",
+                                color = integColor, fontSize = 11.sp,
+                            )
                             if (state.gnssPermission == "未授予") {
                                 TextButton(onClick = {
                                     permissionLauncher.launch(
@@ -1327,6 +1568,11 @@ fun FieldScreen(onOpenCleanup: (() -> Unit)? = null) {
                                     )
                                 } else { pendingStart = true; permissionLauncher.launch(PERMISSIONS) }
                             }
+                            CalibEntry(
+                                title = "④ 星垂修正（导入 / 自评估 / 拟合）",
+                                desc = "用本机已有星光包评估当前星垂；可直接导入 star-vertical.json，或用星图天顶与 IMU 天顶拟合后写入私有目录（自动备份旧值）。",
+                                action = "打开星垂工具",
+                            ) { openSheet = null; showStarVertical = true }
                             Spacer(Modifier.height(10.dp))
                             Text("点阵图案（打印 A4，20 mm 间距，9×13 点）", color = FieldAccent, fontSize = 12.sp)
                             Text(

@@ -187,7 +187,18 @@ class FrameMeta(
     val awbMode: Int,
     val frameDurationNs: Long,
     val note: String = "",
+    /** 曝光开始/中点的修正 UTC（毫秒）；0 = 旧包，回退 wallClockUtcMs。 */
+    val utcExposureStartMs: Long = 0L,
+    val utcExposureMidMs: Long = 0L,
+    /** 采集时使用的 true UTC − 墙钟偏移与不确定度。 */
+    val utcOffsetMs: Long = 0L,
+    val utcUncertaintyMs: Double = 0.0,
+    /** ntp / system / unknown */
+    val timeSource: String = "",
 ) {
+    /** 解算统一使用的时间：优先曝光中点修正 UTC，旧包回退墙钟。 */
+    val utcMs: Long get() = if (utcExposureMidMs > 0L) utcExposureMidMs else wallClockUtcMs
+
     fun toMap(): Map<String, Any?> = linkedMapOf(
         "index" to index,
         "sensor_timestamp_ns" to sensorTimestampNs,
@@ -206,6 +217,11 @@ class FrameMeta(
         "awb_mode" to awbMode,
         "frame_duration_ns" to frameDurationNs,
         "note" to note,
+        "utc_exposure_start_ms" to utcExposureStartMs,
+        "utc_exposure_mid_ms" to utcExposureMidMs,
+        "utc_offset_ms" to utcOffsetMs,
+        "utc_uncertainty_ms" to utcUncertaintyMs,
+        "time_source" to timeSource,
     )
 
     companion object {
@@ -227,6 +243,11 @@ class FrameMeta(
             awbMode = map.int("awb_mode", -1),
             frameDurationNs = map.long("frame_duration_ns"),
             note = map.str("note"),
+            utcExposureStartMs = map.long("utc_exposure_start_ms", 0L),
+            utcExposureMidMs = map.long("utc_exposure_mid_ms", 0L),
+            utcOffsetMs = map.long("utc_offset_ms", 0L),
+            utcUncertaintyMs = map.num("utc_uncertainty_ms", 0.0),
+            timeSource = map.str("time_source", ""),
         )
     }
 }
@@ -249,6 +270,11 @@ data class GnssRow(
     val accuracyM: Double,
     val provider: String,
 ) {
+    /** 只有 GPS/GNSS 或合成真值能当真值；network / :last-known 不行。 */
+    val trusted: Boolean
+        get() = (provider.startsWith("gps") || provider == "synthetic") &&
+            !provider.endsWith(":last-known")
+
     fun toMap(): Map<String, Any?> = linkedMapOf(
         "utc_ms" to utcMillis,
         "lat" to lat,
@@ -463,5 +489,3 @@ object Csv {
 
     private fun fmt(v: Double): String = String.format(java.util.Locale.US, "%.7f", v)
 }
-
-

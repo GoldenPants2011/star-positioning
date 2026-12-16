@@ -51,10 +51,27 @@ object DeviceParams {
 
     /** 读取本机星垂修正；没有文件时返回 null（不做修正）。 */
     fun starVertical(context: Context): StarVertical? {
-        StarVertical.load(File(context.filesDir, STAR_VERTICAL_FILE))?.let { return it }
+        val currentFp = runCatching { ExtrinsicConfig.load(context)?.fingerprint() }.getOrNull()
+        fun compatible(sv: StarVertical): Boolean =
+            sv.extrinsicFingerprint.isBlank() || currentFp == null || sv.extrinsicFingerprint == currentFp
+        StarVertical.load(File(context.filesDir, STAR_VERTICAL_FILE))?.let { if (compatible(it)) return it }
         context.getExternalFilesDir(null)?.let { dir ->
-            StarVertical.load(File(dir, STAR_VERTICAL_FILE))?.let { return it }
+            StarVertical.load(File(dir, STAR_VERTICAL_FILE))?.let { if (compatible(it)) return it }
         }
         return null
     }
+
+    /**
+     * 外参变化后，旧星垂不再适用（StarVertical.correctUp 内部使用外参）。
+     * 保留备份并删除当前 star-vertical.json，强制重新标定星垂。
+     */
+    fun invalidateStarVerticalAfterExtrinsic(context: Context): Boolean = runCatching {
+        val f = File(context.filesDir, STAR_VERTICAL_FILE)
+        if (!f.isFile) return false
+        f.copyTo(
+            File(f.parentFile, STAR_VERTICAL_FILE + ".bak-before-extrinsic-" + System.currentTimeMillis()),
+            overwrite = true,
+        )
+        f.delete()
+    }.getOrDefault(false)
 }

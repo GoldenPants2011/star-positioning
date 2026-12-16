@@ -46,6 +46,10 @@ class ClockStatus(
     val networkAvailable: Boolean,
     val stale: Boolean,
     val warnings: List<String>,
+    /** true UTC − 系统墙钟（毫秒）；未对时为 0。 */
+    val utcOffsetMs: Long = 0L,
+    /** 该 offset 的不确定度（毫秒）。 */
+    val utcOffsetUncertaintyMs: Double = 0.0,
 )
 
 class ClockMonitor(
@@ -96,6 +100,8 @@ class ClockMonitor(
                 networkAvailable = network,
                 stale = true,
                 warnings = warnings,
+                utcOffsetMs = 0L,
+                utcOffsetUncertaintyMs = uncertainty,
             )
         }
 
@@ -103,6 +109,8 @@ class ClockMonitor(
         val wallDelta = wall - lastSyncWall
         val elapsedDelta = elapsed - lastSyncElapsed
         val skewMs = abs(wallDelta - elapsedDelta)   // 墙钟相对单调时钟的漂移/跳变
+        // offset 在同步时刻为 true-wall；用单调时延外推，避免墙钟漂移/跳变。
+        val offsetAtNow = (store.getLong(K_SYNC_OFFSET) ?: 0L) + elapsedDelta - wallDelta
 
         if (skewMs > 2_000) warnings.add("WALLCLOCK_JUMP_DETECTED")
         if (!autoTime) warnings.add("AUTO_TIME_DISABLED")
@@ -129,6 +137,8 @@ class ClockMonitor(
             networkAvailable = network,
             stale = stale,
             warnings = warnings,
+            utcOffsetMs = offsetAtNow,
+            utcOffsetUncertaintyMs = uncertainty,
         )
     }
 

@@ -14,6 +14,7 @@ import android.os.Bundle
 import android.os.SystemClock
 import androidx.core.content.ContextCompat
 import com.dsh.starpos.field.GnssRow
+import java.util.ArrayDeque
 import java.util.concurrent.CopyOnWriteArrayList
 
 /**
@@ -30,6 +31,22 @@ class GnssRecorder(private val context: Context) {
 
     enum class Permission { FINE, COARSE, NONE }
 
+    /** 使用时的 GNSS 完整性判断；只做提示，不直接改变定位算法。 */
+    data class Integrity(
+        val level: String,
+        val label: String,
+        val detail: String,
+        val satellitesUsed: Int,
+        val satellitesVisible: Int,
+        val meanCn0DbHz: Double,
+        val fixAgeSec: Double,
+        val accuracyM: Double,
+        val jumpM: Double,
+    ) {
+        val isHealthy: Boolean get() = level == "OK"
+        val isSuspect: Boolean get() = level == "JAMMING_SUSPECT" || level == "SPOOFING_SUSPECT"
+    }
+
     private class Fix(val row: GnssRow, val elapsedMs: Long)
 
     private val manager = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
@@ -45,12 +62,33 @@ class GnssRecorder(private val context: Context) {
     @Volatile var satellitesVisible: Int = 0
         private set
     @Volatile private var lastFixElapsedMs: Long = -1L
+    @Volatile private var lastJumpM: Double = 0.0
+    @Volatile private var lastJumpElapsedMs: Long = -1L
+    @Volatile private var meanCn0DbHz: Double = 0.0
+    private val cn0History = ArrayDeque<Double>()
+    private val cn0Lock = Any()
 
     private val listener = object : LocationListener {
         override fun onLocationChanged(location: Location) {
             if (liveFixes.size > 5000) return
-            liveFixes.add(Fix(toRow(location), SystemClock.elapsedRealtime()))
-            lastFixElapsedMs = SystemClock.elapsedRealtime()
+            val now = SystemClock.elapsedRealtime()
+            val row = toRow(location)
+            // 欺骗/跳变：同一 GPS 连续点的速度远超合理值（静止使用时应接近 0）。
+            if (row.provider.startsWith("gps")) {
+                val prev = liveFixes.lastOrNull { it.row.provider.startsWith("gps") }
+                if (prev != null) {
+                    val dt = (now - prev.elapsedMs) / 1000.0
+                    if (dt in 0.2..30.0) {
+                        val distM = haversineM(prev.row.lat, prev.row.lon, row.lat, row.lon)
+                        if (distM > maxOf(30.0, dt * 50.0)) {
+                            lastJumpM = distM
+                            lastJumpElapsedMs = now
+                        }
+                    }
+                }
+            }
+            liveFixes.add(Fix(row, now))
+            lastFixElapsedMs = now
         }
 
         @Deprecated("兼容旧 API")
@@ -63,8 +101,26 @@ class GnssRecorder(private val context: Context) {
         override fun onSatelliteStatusChanged(status: GnssStatus) {
             satellitesVisible = status.satelliteCount
             var used = 0
-            for (i in 0 until status.satelliteCount) if (status.usedInFix(i)) used++
+            var cn0Sum = 0.0
+            var cn0N = 0
+            for (i in 0 until status.satelliteCount) {
+                if (!status.usedInFix(i)) continue
+                used++
+                val cn0 = status.getCn0DbHz(i)
+                if (cn0.isFinite() && cn0 > 0f) {
+                    cn0Sum += cn0
+                    cn0N++
+                }
+            }
             satellitesUsed = used
+            val mean = if (cn0N > 0) cn0Sum / cn0N else 0.0
+            meanCn0DbHz = mean
+            if (mean > 0) {
+                synchronized(cn0Lock) {
+                    cn0History.addLast(mean)
+                    while (cn0History.size > 30) cn0History.removeFirst()
+                }
+            }
         }
     }
 
@@ -145,6 +201,66 @@ class GnssRecorder(private val context: Context) {
         }
     }
 
+    /** 基于卫星数、C/N0、定位新鲜度、位置跳变的 GNSS 完整性判断。 */
+    fun integrity(): Integrity {
+        val now = SystemClock.elapsedRealtime()
+        val used = satellitesUsed
+        val visible = satellitesVisible
+        val age = if (lastFixElapsedMs < 0) -1.0 else (now - lastFixElapsedMs) / 1000.0
+        val best = bestLive(15_000L)
+        val accuracy = best?.accuracyM ?: -1.0
+        val gpsOnly = best?.provider?.startsWith("gps") == true
+        val recentJump = lastJumpElapsedMs > 0 && now - lastJumpElapsedMs < 30_000L
+        val jump = if (recentJump) lastJumpM else 0.0
+        val cn0Drop = synchronized(cn0Lock) {
+            if (cn0History.size < 5 || meanCn0DbHz <= 0.0) 0.0
+            else {
+                val sorted = cn0History.toList().sorted()
+                val med = sorted[sorted.size / 2]
+                (med - meanCn0DbHz).coerceAtLeast(0.0)
+            }
+        }
+        fun result(level: String, label: String, detail: String) = Integrity(
+            level, label, detail, used, visible, meanCn0DbHz, age, accuracy, jump,
+        )
+        when {
+            permission == Permission.NONE ->
+                return result("DENIED", "GNSS 被拒止", "未授予定位权限")
+            !providerEnabled ->
+                return result("DENIED", "GNSS 被关闭", "系统 GPS 开关关闭")
+            age < 0.0 || age > 15.0 -> {
+                val why = when {
+                    visible <= 0 -> "看不到卫星（遮挡/室内/天线异常）"
+                    used <= 0 -> "有卫星但未参与定位（可见 $visible 颗）"
+                    else -> "有 $used 颗在用卫星但已 %.0f s 无定位".format(age)
+                }
+                return if (visible > 0 || used > 0) {
+                    result("JAMMING_SUSPECT", "疑似 GNSS 干扰/拒止", why)
+                } else {
+                    result("NO_FIX", "无 GNSS 定位", why)
+                }
+            }
+            !gpsOnly ->
+                return result("NETWORK_ONLY", "仅网络定位", "不是 GPS/GNSS 真实定位，不能当真值")
+            recentJump ->
+                return result("SPOOFING_SUSPECT", "疑似 GNSS 欺骗/跳变", "位置在短时间内跳变 %.0f m".format(jump))
+            used in 1..3 ->
+                return result("WEAK", "GNSS 信号弱", "仅 $used 颗卫星参与定位，精度 ±%.0f m".format(accuracy))
+            accuracy > 50.0 ->
+                return result("WEAK", "GNSS 精度差", "±%.0f m，卫星 $used 颗".format(accuracy))
+            meanCn0DbHz in 0.1..19.9 ->
+                return result("JAMMING_SUSPECT", "疑似 GNSS 干扰", "C/N0 均值仅 %.1f dB-Hz（$used 颗）".format(meanCn0DbHz))
+            cn0Drop > 8.0 ->
+                return result("JAMMING_SUSPECT", "疑似 GNSS 干扰", "C/N0 比近期中位低 %.1f dB（当前 %.1f dB-Hz）".format(cn0Drop, meanCn0DbHz))
+            else -> return result(
+                "OK", "GNSS 正常",
+                "GPS · %d 颗 · C/N0 %.1f dB-Hz · ±%.0f m · %.1f s 前".format(
+                    used, meanCn0DbHz, accuracy, age,
+                ),
+            )
+        }
+    }
+
     /** 本次会话的实时定位（按新鲜度/来源/精度挑最好的一条），没有则 null。 */
     fun bestLive(maxAgeMs: Long = 180_000L): GnssRow? {
         val now = SystemClock.elapsedRealtime()
@@ -158,6 +274,16 @@ class GnssRecorder(private val context: Context) {
 
     /** 实时定位（只含本次会话），用于写 gnss.csv。 */
     fun rows(): List<GnssRow> = liveFixes.map { it.row }
+
+    private fun haversineM(lat1: Double, lon1: Double, lat2: Double, lon2: Double): Double {
+        val r = 6_371_008.8
+        val dLat = Math.toRadians(lat2 - lat1)
+        val dLon = Math.toRadians(lon2 - lon1)
+        val a = kotlin.math.sin(dLat / 2) * kotlin.math.sin(dLat / 2) +
+            kotlin.math.cos(Math.toRadians(lat1)) * kotlin.math.cos(Math.toRadians(lat2)) *
+            kotlin.math.sin(dLon / 2) * kotlin.math.sin(dLon / 2)
+        return r * 2 * kotlin.math.asin(kotlin.math.sqrt(a).coerceAtMost(1.0))
+    }
 
     private fun toRow(location: Location): GnssRow = GnssRow(
         utcMillis = location.time,
