@@ -38,7 +38,14 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
 import com.dsh.starpos.BuildConfig
+import com.dsh.starpos.android.AccelBiasStore
 import com.dsh.starpos.android.DiagLog
+import com.dsh.starpos.android.AndroidTimeSource
+import com.dsh.starpos.android.SharedPreferencesStore
+import com.dsh.starpos.android.TimeAudit
+import com.dsh.starpos.core.ClockMonitor
+import com.dsh.starpos.core.NtpClient
+import com.dsh.starpos.field.DelayedTimeSync
 import java.io.File
 
 /** 设置（骨架）：外观、采集准备、诊断、关于。 */
@@ -49,6 +56,7 @@ fun SettingsScreen(
     colorAssist: Boolean,
     onColorAssistChange: (Boolean) -> Unit,
     onOpenSelfCheck: () -> Unit,
+    onOpenBiasCalibration: () -> Unit,
     onOpenLogs: () -> Unit,
     onOpenPresets: () -> Unit,
     onOpenCleanup: () -> Unit,
@@ -70,6 +78,8 @@ fun SettingsScreen(
     var bortle by remember { mutableStateOf(prefs.getInt("bortle", 5)) }
     var ntpTestMsg by remember { mutableStateOf<String?>(null) }
     var ntpTesting by remember { mutableStateOf(false) }
+    var delayedBusy by remember { mutableStateOf(false) }
+    var delayedMsg by remember { mutableStateOf("") }
     val scope = rememberCoroutineScope()
     Column(Modifier.fillMaxSize().background(AppBg)) {
         Text(
@@ -98,6 +108,12 @@ fun SettingsScreen(
             ActionRow("查看会话", "采集包列表、分享/导出 ZIP", onOpenSessions)
             ActionRow("浏览诊断日志", "查看最近 2000 行（按级别着色）") { onOpenLogs() }
             ActionRow("分享诊断日志", "最近日志文件，用于排查卡帧/闪退") { shareDiagLog(context) }
+            GroupTitle("IMU 标定")
+            ActionRow(
+                "IMU 加速度计零偏标定（任意姿态拟合）",
+                "全屏独立页面，标定时不启用相机；任意姿态静置 12 s，至少 6 个、建议 8–12 个；先展示新旧对比，需手动点“保存并生效”。当前已存：${accelBiasSummary(context)}",
+                onOpenBiasCalibration,
+            )
             GroupTitle("高级")
             ToggleRow(
                 title = "自动 NTP 对时",
@@ -112,6 +128,66 @@ fun SettingsScreen(
                 title = "NTP 服务器",
                 subtitle = "当前：$ntpHost（点开选择长期可用服务器）",
             ) { showNtp = true }
+            if (delayedBusy || delayedMsg.isNotBlank()) {
+                Text(
+                    delayedMsg,
+                    color = if (delayedMsg.startsWith("成功")) AppOk else if (delayedBusy) AppDim else AppWarn,
+                    fontSize = 10.sp,
+                    lineHeight = 15.sp,
+                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp),
+                )
+            }
+            ActionRow(
+                title = "离线采集延迟对时",
+                subtitle = "飞机模式/无网采集后，回到网络点这里：只处理本次启动周期登记的离线包（旧版本/无索引才回退全扫），" +
+                    "按 NTP 与同 boot_id 的单调时钟回推 UTC（只更新包内 UTC 与 time_audit，不改原始帧；重启过拒绝自动回推）",
+            ) {
+                if (!delayedBusy) {
+                    delayedBusy = true
+                    delayedMsg = "正在查询 NTP 并扫描离线包…"
+                    scope.launch {
+                        val host = ntpHost
+                        val res = withContext(Dispatchers.IO) {
+                            runCatching { NtpClient.query(host, 2500) }.getOrNull()
+                        }
+                        if (res == null) {
+                            delayedMsg = "失败：$host 无响应/不可达；未修改任何数据包"
+                        } else {
+                            val resultMsg = withContext(Dispatchers.IO) {
+                                runCatching {
+                                    val syncElapsedNs = android.os.SystemClock.elapsedRealtimeNanos()
+                                    val syncUtcMs = System.currentTimeMillis() + res.offsetMs
+                                    val bootId = TimeAudit.currentBootId(context)
+                                    val sessionsDir = File(
+                                        context.getExternalFilesDir(null) ?: context.filesDir, "sessions",
+                                    )
+                                    val baseUncertainty = maxOf(5.0, res.rttMs / 2.0 + 1.0)
+                                    val summary = DelayedTimeSync.applyToRecent(
+                                        sessionsDir = sessionsDir,
+                                        syncBootId = bootId,
+                                        syncElapsedNs = syncElapsedNs,
+                                        syncUtcMs = syncUtcMs,
+                                        syncOffsetMs = res.offsetMs,
+                                        baseUncertaintyMs = baseUncertainty,
+                                        ntpRttMs = res.rttMs,
+                                        nowUtcMs = System.currentTimeMillis() + res.offsetMs,
+                                        candidateNames = if (TimeAudit.hasIndex(context, bootId))
+                                            TimeAudit.packagesForBoot(context, bootId) else null,
+                                    )
+                                    runCatching {
+                                        ClockMonitor(AndroidTimeSource(context), SharedPreferencesStore(context))
+                                            .recordSync(res.offsetMs)
+                                    }
+                                    "成功：NTP ${res.server}（偏差 ${res.offsetMs} ms，RTT ${res.rttMs} ms）\n" +
+                                        summary.text
+                                }.getOrElse { "失败：${it.message ?: it.javaClass.simpleName}" }
+                            }
+                            delayedMsg = resultMsg
+                        }
+                        delayedBusy = false
+                    }
+                }
+            }
             ToggleRow(
                 title = "星光垂直修正（StarVertical）",
                 subtitle = "由星光+GNSS真值标定的设备系小倾角（默认开；关掉用于对照）",
@@ -174,9 +250,12 @@ fun SettingsScreen(
             )
             ChoiceRow(
                 title = "星表版本",
-                subtitle = if (starCatalog == "j2016") "Gaia 参考历元（J2016.0，ICRS）；与 J2000+自行等价，用于对照/换表试验"
-                else "默认：HYG v41 J2000（含自行；约 2000–2050 适用）",
-                options = listOf("J2000" to "j2000", "J2016.0" to "j2016"),
+        subtitle = when (starCatalog) {
+            "j2000" -> "原始 HYG v41 J2000（留存/对照，运行时仍按拍摄时刻传播自行）"
+            "j2016" -> "HYG 传播到 J2016.0（保留用于对照/兼容）"
+            else -> "默认：混合星表（HYG J2000+自行传播到 J2026.5，运行时再按拍摄时刻传播）"
+        },
+        options = listOf("J2000 原始" to "j2000", "混合 J2026.5" to "hybrid", "J2016.0" to "j2016"),
                 selected = starCatalog,
                 onSelect = {
                     starCatalog = it
@@ -346,6 +425,7 @@ private fun InfoRow(title: String, value: String) {
 
 private fun shareDiagLog(context: Context) {
     runCatching {
+        DiagLog.flush()
         val f: File? = DiagLog.file()
         if (f == null || !f.exists()) return
         val uri = FileProvider.getUriForFile(context, context.packageName + ".fileprovider", f)
@@ -357,6 +437,13 @@ private fun shareDiagLog(context: Context) {
         }
         context.startActivity(Intent.createChooser(i, "分享诊断日志"))
     }
+}
+
+private fun accelBiasSummary(context: Context): String {
+    val e = AccelBiasStore.load(context) ?: return "未标定"
+    if (!e.calibrated) return "未标定"
+    val mg = 9.80665 / 1000.0
+    return "(%.1f, %.1f, %.1f) mg".format(e.bias[0] / mg, e.bias[1] / mg, e.bias[2] / mg)
 }
 
 @Composable

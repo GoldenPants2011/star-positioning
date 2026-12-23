@@ -6,8 +6,8 @@ plugins {
 }
 
 // 版本号集中在这里：既进 APK 元数据，也进产物文件名
-val appVersionCode = 153
-val appVersionName = "0.9.101-M2"
+val appVersionCode = 186
+val appVersionName = "0.9.134-M2"
 
 android {
   namespace = "com.dsh.starpos"
@@ -66,6 +66,11 @@ android {
     resources { excludes += "/META-INF/{AL2.0,LGPL2.1}" }
   }
 
+  // DE440s SPK 是随机读取的二进制资源：不压缩打包，避免安装包内重复压缩 32 MB。
+  androidResources {
+    noCompress += "bsp"
+  }
+
   testOptions {
     unitTests.isReturnDefaultValues = true
   }
@@ -78,6 +83,7 @@ tasks.withType<Test>().configureEach {
   if (!fullAnalysis) {
     exclude(
       "**/FieldInboxReportTest.class",
+      "**/MixedCatalogEvalAllTest.class",
       "**/MoonJointFixWithMatrixTest.class",
       "**/SessionSummaryTest.class",
       "**/BatchSummaryTest.class",
@@ -114,6 +120,26 @@ tasks.withType<Test>().configureEach {
       "**/DebugStar003438Test.class",
       "**/WideAngleProdTest.class",
       "**/WideExtrinsicFitTest.class",
+      "**/CandidateExtCheckTest.class",
+      "**/StarVerticalTradeoffTest.class",
+      "**/StarVerticalFreeFitTest.class",
+      "**/LegacyStarQualityAuditTest.class",
+      "**/TwoBodyCandidateAuditTest.class",
+      "**/NewExtCompareTest.class",
+      "**/NewExtDataProbeTest.class",
+      "**/NewBatch1222AuditTest.class",
+      "**/NewBatchPointingAuditTest.class",
+      "**/StarPointAnnotationExportTest.class",
+      "**/ProbeBlobAuditTest.class",
+      "**/NewBatch0244AuditTest.class",
+      "**/TonightRefitTest.class",
+      "**/LunarEphemerisAuditTest.class",
+      "**/TempRefitExportTest.class",
+      "**/TempRefitValidateTest.class",
+      "**/TempExtLegacyValidationTest.class",
+      "**/TonightAttitudeErrorAuditTest.class",
+      "**/StarPairGeometryValidationTest.class",
+      "**/StarPairOldDataAuditTest.class",
     )
     maxParallelForks = 2
   }
@@ -145,46 +171,6 @@ dependencies {
   testImplementation(libs.junit)
   testImplementation(libs.commons.math3)
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 

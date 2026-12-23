@@ -775,7 +775,7 @@ object MoonQuality {
         for (o in observations) {
             val v = check(o, width, height, median)
             if (v.accepted) {
-                val ephem = Moon.ephemerisAt(o.utcMillis)
+                val ephem = com.dsh.starpos.astro.EphemerisProvider.moonGeocentricTod(o.utcMillis)
                 sights.add(
                     Moon.Sight(
                         o.utcMillis, o.gast, o.altRad, v.sigmaDeg,
@@ -803,6 +803,5 @@ object MoonQuality {
         return Moon.solveOrbit(sights) to dropped
     }
 }
-
 
 

@@ -51,9 +51,8 @@ import com.dsh.starpos.core.ClockMonitor
 import com.dsh.starpos.core.ClockStatus
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import com.dsh.starpos.android.ImuBiasCalibrator
 import com.dsh.starpos.android.AccelBiasStore
-import com.dsh.starpos.field.AccelBiasCalibration
+import com.dsh.starpos.field.ExtrinsicConfig
 import com.dsh.starpos.field.StarVertical
 import com.dsh.starpos.android.StarVerticalTool
 import com.dsh.starpos.android.DeviceParams
@@ -73,17 +72,21 @@ private val FieldCardBg: Color get() = AppCard
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun FieldScreen(onOpenCleanup: (() -> Unit)? = null) {
+fun FieldScreen(
+    onOpenCleanup: (() -> Unit)? = null,
+    onOpenPlumbTool: (() -> Unit)? = null,
+    onOpenProfiles: (() -> Unit)? = null,
+) {
     val context = LocalContext.current
     val controller = remember { FieldSessionController(context) }
     val clockMonitor = remember { ClockMonitor(AndroidTimeSource(context), SharedPreferencesStore(context)) }
+    val prefs = remember { context.getSharedPreferences("field_ui", Context.MODE_PRIVATE) }
     val state by controller.state.collectAsState()
     var clock by remember { mutableStateOf<ClockStatus?>(null) }
     var textureView by remember { mutableStateOf<TextureView?>(null) }
-    var frames by remember { mutableStateOf(3) }
-    var exposureNs by remember { mutableStateOf(8_000_000_000L) }
-    var iso by remember { mutableStateOf(800) }
-    val prefs = remember { context.getSharedPreferences("field_ui", Context.MODE_PRIVATE) }
+    var frames by remember { mutableStateOf(prefs.getInt("frames", 3)) }
+    var exposureNs by remember { mutableStateOf(prefs.getLong("exposure_ns", 8_000_000_000L)) }
+    var iso by remember { mutableStateOf(prefs.getInt("iso", 800)) }
     var permsGranted by remember { mutableStateOf(fieldPermissionsGranted(context)) }
     var pendingStart by remember { mutableStateOf(false) }
     val previewTicks = remember { androidx.compose.runtime.mutableIntStateOf(0) }
@@ -91,7 +94,7 @@ fun FieldScreen(onOpenCleanup: (() -> Unit)? = null) {
     var showSunConfirm by remember { mutableStateOf(false) }
     var showCaptureConfirm by remember { mutableStateOf(false) }
     var showDiagLog by remember { mutableStateOf(false) }
-    var hdrEnabled by remember { mutableStateOf(false) }
+    var hdrEnabled by remember { mutableStateOf(prefs.getBoolean("hdr", false)) }
     var openSheet by remember { mutableStateOf<String?>(null) }
     val presets = remember { ExposurePresets.load(context) }
     val appPrefs = remember { context.getSharedPreferences("starpos", Context.MODE_PRIVATE) }
@@ -102,16 +105,9 @@ fun FieldScreen(onOpenCleanup: (() -> Unit)? = null) {
     var pendingSunCamera by remember { mutableStateOf<String?>(null) }
     var showLowSpace by remember { mutableStateOf(false) }
     var showCameraInv by remember { mutableStateOf(false) }
-    var mirrorAssist by remember { mutableStateOf(false) }
-    var mirrorHeight by remember { mutableStateOf(0.4f) }
-    // ---- IMU 零偏标定（六位置法）----
-    var showBiasCal by remember { mutableStateOf(false) }
-    var biasStep by remember { mutableStateOf(0) }
-    var biasRunning by remember { mutableStateOf(false) }
-    var biasSeconds by remember { mutableStateOf(15) }
-    var biasPhase by remember { mutableStateOf("place") }
-    var biasMsg by remember { mutableStateOf("") }
-    var biasResult by remember { mutableStateOf<AccelBiasCalibration.Result?>(null) }
+    var mirrorAssist by remember { mutableStateOf(prefs.getBoolean("mirror_assist", false)) }
+    var mirrorHeight by remember { mutableStateOf(prefs.getFloat("mirror_height", 0.4f)) }
+    var controlsLoaded by remember { mutableStateOf(false) }
     // ---- 星垂修正：导入 / 自评估 / 拟合 ----
     var showStarVertical by remember { mutableStateOf(false) }
     val svScope = rememberCoroutineScope()
@@ -123,6 +119,11 @@ fun FieldScreen(onOpenCleanup: (() -> Unit)? = null) {
     var svSelected by remember { mutableStateOf<Set<String>>(emptySet()) }
     var svFit by remember { mutableStateOf<StarVerticalTool.Fit?>(null) }
     var svForceConfirm by remember { mutableStateOf(false) }
+    var svRange by remember { mutableStateOf(20) }
+    var showExtEval by remember { mutableStateOf(false) }
+    var extEvalFiles by remember { mutableStateOf<List<File>>(emptyList()) }
+    var extEvalMsg by remember { mutableStateOf("") }
+    var extEvalBusy by remember { mutableStateOf(false) }
 
     suspend fun runStarVerticalAuto(force: Boolean, packages: List<File>) {
         if (packages.isEmpty()) {
@@ -149,10 +150,10 @@ fun FieldScreen(onOpenCleanup: (() -> Unit)? = null) {
         svBusy = false
     }
 
-    LaunchedEffect(showStarVertical) {
+    LaunchedEffect(showStarVertical, svRange) {
         if (showStarVertical) {
             svLoading = true
-            val list = withContext(Dispatchers.IO) { StarVerticalTool.starPackages(context) }
+            val list = withContext(Dispatchers.IO) { StarVerticalTool.starPackages(context, svRange) }
             svPackages = list
             svSelected = list.take(1).map { it.name }.toSet()  // 默认只选最新包，避免一开评估就扫全部
             svFit = null
@@ -162,6 +163,25 @@ fun FieldScreen(onOpenCleanup: (() -> Unit)? = null) {
             if (list.isNotEmpty()) {
                 runStarVerticalAuto(false, list.take(1))
             }
+        }
+    }
+    LaunchedEffect(showExtEval) {
+        if (showExtEval) {
+            extEvalFiles = withContext(Dispatchers.IO) {
+                val root = File(context.getExternalFilesDir(null) ?: context.filesDir, "sessions")
+                (root.listFiles { f -> f.isFile && f.name.endsWith(".zip") } ?: emptyArray())
+                    .sortedByDescending { it.lastModified() }.take(80)
+                    .filter { f ->
+                        if (f.name.startsWith("ext-")) return@filter true
+                        runCatching {
+                            com.dsh.starpos.field.BundleReader.open(f).use { r ->
+                                val note = (r.manifest.note ?: "").uppercase()
+                                note.contains("EXTRINSIC") || (r.manifest.capture["note"] as? String ?: "").uppercase().contains("EXTRINSIC")
+                            }
+                        }.getOrDefault(false)
+                    }
+            }
+            extEvalMsg = "仅显示 ext-/EXTRINSIC 外参采集包；选择后评估，默认不覆盖 active。"
         }
     }
     val svImportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -194,18 +214,6 @@ fun FieldScreen(onOpenCleanup: (() -> Unit)? = null) {
             if (!msg.startsWith("导入失败")) controller.refreshPreflight(clockMonitor.status())
         }
     }
-    val biasMeans = remember { mutableStateListOf<DoubleArray>() }
-    val biasCalibrator = remember { ImuBiasCalibrator(context) }
-    val biasScope = rememberCoroutineScope()
-    val biasPoses = listOf(
-        "屏幕朝上（平放桌面，别碰）",
-        "屏幕朝下（屏幕贴桌面）",
-        "左侧边朝下（横着立起来）",
-        "右侧边朝下",
-        "顶边朝下（竖着立起来）",
-        "底边朝下",
-    )
-
     // 设备上限已知时，把 ISO 状态夹回可用范围（避免 12800 这类非法值残留在状态里）
     androidx.compose.runtime.LaunchedEffect(state.maxIso) {
         if (state.maxIso > 0 && iso > state.maxIso) iso = state.maxIso
@@ -236,9 +244,10 @@ fun FieldScreen(onOpenCleanup: (() -> Unit)? = null) {
     }
 
     // 进入页面就开预览：之前只有点"开始采集"才开相机，且会话只建一次，界面里看不到画面
-    LaunchedEffect(textureView, permsGranted) {
+    LaunchedEffect(textureView, permsGranted, controlsLoaded) {
         val tv = textureView ?: return@LaunchedEffect
-        if (permsGranted) controller.openPreview(tv)
+        // 先恢复上次相机/模式参数，再开预览，避免先开默认相机再切回造成闪断。
+        if (permsGranted && controlsLoaded) controller.openPreview(tv)
     }
 
     // 采集期间保持屏幕常亮：锁屏会让定位更新与相机预览被限流
@@ -303,6 +312,7 @@ fun FieldScreen(onOpenCleanup: (() -> Unit)? = null) {
 
     // 分享诊断日志文件（FileProvider）
     val shareDiagLog: () -> Unit = {
+        DiagLog.flush()
         val f = DiagLog.file()
         if (f == null || !f.exists()) {
             Toast.makeText(context, "日志文件不存在", Toast.LENGTH_SHORT).show()
@@ -351,8 +361,14 @@ fun FieldScreen(onOpenCleanup: (() -> Unit)? = null) {
 
     // 首次进入现场采集页就自动申请权限（不再等用户点"开始采集"才弹窗）
     LaunchedEffect(Unit) {
-        val defCam = appPrefs.getString("default_camera", "0") ?: "0"
-        if (defCam != "0") controller.setCameraId(defCam)
+        // 恢复上次固定的相机/曝光/ISO/模式/水镜设置；换页面或重进 App 不再回到默认。
+        val savedCam = prefs.getString("camera_id", null)
+            ?: appPrefs.getString("default_camera", "0") ?: "0"
+        controller.setCameraId(if (savedCam == "0") null else savedCam)
+        val savedMode = prefs.getInt("preview_mode", 0).coerceIn(0, 5)
+        controller.setPreviewMode(savedMode, exposureNs, iso)
+        controller.setMirrorAssist(mirrorAssist, mirrorHeight.toDouble())
+        controlsLoaded = true
         if (Storage.stats(context).freeBytes < Storage.DANGER_FREE_BYTES) showLowSpace = true
         if (!permsGranted) {
             val asked = prefs.getBoolean("perm_asked", false)
@@ -361,6 +377,24 @@ fun FieldScreen(onOpenCleanup: (() -> Unit)? = null) {
                 permissionLauncher.launch(PERMISSIONS)
             }
         }
+    }
+
+    // 相机参数变更即持久化到 field_ui；切换 Tab/重新进入采集页后恢复。
+    LaunchedEffect(
+        frames, exposureNs, iso, hdrEnabled, mirrorAssist, mirrorHeight,
+        state.previewMode, controller.cameraId, controlsLoaded,
+    ) {
+        if (!controlsLoaded) return@LaunchedEffect
+        prefs.edit()
+            .putInt("frames", frames)
+            .putLong("exposure_ns", exposureNs)
+            .putInt("iso", iso)
+            .putBoolean("hdr", hdrEnabled)
+            .putBoolean("mirror_assist", mirrorAssist)
+            .putFloat("mirror_height", mirrorHeight)
+            .putInt("preview_mode", state.previewMode)
+            .putString("camera_id", controller.cameraId ?: "0")
+            .apply()
     }
 
     Column(
@@ -425,15 +459,17 @@ fun FieldScreen(onOpenCleanup: (() -> Unit)? = null) {
             ) {
                 Column(Modifier.padding(14.dp)) {
                     Text(
-                        (if (isIntr) "内参标定（手动 12 帧）" else "外参标定（手动 8 帧）") +
+                        state.calibLabel.ifBlank { if (isIntr) "内参标定（手动 12 帧）" else "外参标定（手动 8 帧）" } +
                             " · 第 ${state.calibShot}/${state.calibTotal} 帧",
                         color = FieldWarn, fontSize = 13.sp,
                     )
                     Text(
-                        if (isIntr) {
+                        state.calibHint.ifBlank {
+                            if (isIntr) {
                             "把点阵板放在 0.5~1.5 m 处；每帧换一个角度/位置，画面里点阵要占 1/3 以上。拍完 12 帧自动打包。"
-                        } else {
+                            } else {
                             "三脚架固定：每帧换角度（左右转 3、俯仰 3、绕光轴滚转 2），停稳再按「拍一帧」。拍完 8 帧自动打包。"
+                            }
                         },
                         color = Color(0xFFCFC6B0), fontSize = 11.sp,
                     )
@@ -951,110 +987,6 @@ fun FieldScreen(onOpenCleanup: (() -> Unit)? = null) {
                 TextButton(onClick = { showTuning = true }) {
                     Text("预览调参（曝光/堆栈/模糊/增强/γ）…", fontSize = 12.sp)
                 }
-                if (showBiasCal) {
-                    androidx.compose.material3.AlertDialog(
-                        onDismissRequest = { if (!biasRunning) showBiasCal = false },
-                        title = { Text("加速度计零偏标定（六位置法）") },
-                        text = {
-                            Column(Modifier.height(380.dp).verticalScroll(rememberScrollState())) {
-                                Text(
-                                    "把手机按下面顺序静置，每个姿态点一次\"采集\"（15 秒）。\n" +
-                                        "不需要天空/户外，室内桌面即可；垫块歪一点没关系（算法对倾角不敏感）。",
-                                    color = Color(0xFF9AA5B8), fontSize = 11.sp,
-                                )
-                                Spacer(Modifier.height(6.dp))
-                                if (biasMeans.size < 6) {
-                                    Text(
-                                        "第 ${biasStep + 1}/6 步：${biasPoses[biasStep]}",
-                                        color = Color(0xFFBFD0E8), fontSize = 13.sp,
-                                    )
-                                    if (biasRunning) {
-                                        Text(
-                                            if (biasPhase == "place") "请摆好姿态：$biasSeconds s 后开始采集（屏幕朝下时不用点屏幕）"
-                                            else "采集中… 剩余 $biasSeconds s（别碰手机）",
-                                            color = FieldWarn, fontSize = 12.sp,
-                                        )
-                                    }
-                                    Button(
-                                        enabled = !biasRunning,
-                                        onClick = {
-                                            biasMsg = ""
-                                            biasRunning = true
-                                            biasPhase = "place"
-                                            biasSeconds = 8
-                                            biasScope.launch {
-                                                repeat(8) {
-                                                    delay(1000)
-                                                    biasSeconds--
-                                                }
-                                                biasCalibrator.startPose()
-                                                biasPhase = "collect"
-                                                biasSeconds = 15
-                                                repeat(15) {
-                                                    delay(1000)
-                                                    biasSeconds--
-                                                }
-                                                val r = biasCalibrator.endPose()
-                                                biasRunning = false
-                                                if (r == null) {
-                                                    biasMsg = "采样太少，本姿态重来"
-                                                } else {
-                                                    biasMeans.add(r.first)
-                                                    biasMsg = "本姿态抖动 %.2f m/s²".format(r.second)
-                                                    if (biasMeans.size >= 6) {
-                                                        biasResult = AccelBiasCalibration.solve(biasMeans.toList())
-                                                    } else {
-                                                        biasStep = biasMeans.size
-                                                    }
-                                                }
-                                            }
-                                        },
-                                    ) { Text("采集（15 s）") }
-                                    Text(biasMsg, color = Color(0xFF7E889C), fontSize = 10.sp)
-                                } else {
-                                    val res = biasResult
-                                    if (res == null) {
-                                        Text("标定失败：姿态不足或某轴缺失，请重来。", color = FieldBad, fontSize = 12.sp)
-                                    } else {
-                                        Text("结果：g = %.3f m/s²，残差 %.3f m/s²".format(res.g, res.rmsMps2), fontSize = 12.sp, color = Color(0xFFBFD0E8))
-                                        Text("零偏 = (%.1f, %.1f, %.1f) mg".format(res.bias[0] / 9.80665 * 1000, res.bias[1] / 9.80665 * 1000, res.bias[2] / 9.80665 * 1000), fontSize = 12.sp, color = Color(0xFFBFD0E8))
-                                        Text("等效倾斜误差 %.2f°（越小越好）".format(res.tiltErrorDeg), fontSize = 12.sp, color = FieldOk)
-                                        res.warnings.forEach { Text("警告：$it", color = FieldWarn, fontSize = 11.sp) }
-                                    }
-                                    Row {
-                                        Button(onClick = {
-                                            val r = biasResult
-                                            if (r != null) {
-                                                val ok = AccelBiasStore.save(context, r.bias, r.g, r.rmsMps2)
-                                                biasMsg = if (ok) "已保存并生效" else "保存失败"
-                                            }
-                                        }) { Text("保存并生效") }
-                                        Spacer(Modifier.width(8.dp))
-                                        TextButton(onClick = {
-                                            biasMeans.clear(); biasStep = 0; biasResult = null; biasMsg = ""
-                                        }) { Text("重新标定") }
-                                    }
-                                }
-                                Text(biasMsg, color = FieldOk, fontSize = 11.sp)
-                                Spacer(Modifier.height(6.dp))
-                                val stored = remember(showBiasCal) { AccelBiasStore.load(context) }
-                                stored?.let {
-                                    Text("已存零偏：%.1f, %.1f, %.1f mg（保存于 %s）".format(
-                                        it.bias[0] / 9.80665 * 1000, it.bias[1] / 9.80665 * 1000, it.bias[2] / 9.80665 * 1000,
-                                        java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.US).format(java.util.Date(it.savedAtUtcMs)),
-                                    ), color = Color(0xFF7E889C), fontSize = 10.sp)
-                                }
-                                TextButton(onClick = {
-                                    AccelBiasStore.clear(context)
-                                    biasMsg = "已清除零偏"
-                                }) { Text("清除已存零偏", color = FieldWarn, fontSize = 11.sp) }
-                            }
-                        },
-                        confirmButton = {
-                            androidx.compose.material3.TextButton(onClick = { showBiasCal = false }) { Text("关闭") }
-                        },
-                    )
-                }
                 if (showCameraInv) {
                     androidx.compose.material3.AlertDialog(
                         onDismissRequest = { showCameraInv = false },
@@ -1170,7 +1102,7 @@ fun FieldScreen(onOpenCleanup: (() -> Unit)? = null) {
                             Box(Modifier.height(400.dp)) {
                                 Column(Modifier.verticalScroll(rememberScrollState())) {
                                     Text(
-                                        DiagLog.tailText(200),
+                                        DiagLog.recentText(200),
                                         fontFamily = FontFamily.Monospace,
                                         fontSize = 9.sp,
                                         color = Color(0xFFBFD0E8),
@@ -1184,6 +1116,53 @@ fun FieldScreen(onOpenCleanup: (() -> Unit)? = null) {
                         dismissButton = {
                             androidx.compose.material3.TextButton(onClick = { showDiagLog = false }) { Text("关闭") }
                         },
+                    )
+                }
+                if (showExtEval) {
+                    AlertDialog(
+                        onDismissRequest = { if (!extEvalBusy) showExtEval = false },
+                        title = { Text("星空外参评估 · 仅显示外参采集包") },
+                        text = {
+                            Column(Modifier.heightIn(max = 560.dp).verticalScroll(rememberScrollState())) {
+                                Text(extEvalMsg, color = FieldAccent, fontSize = 11.sp, lineHeight = 15.sp)
+                                Spacer(Modifier.height(8.dp))
+                                if (extEvalFiles.isEmpty()) Text("没有 ext-/EXTRINSIC 外参采集包", color = FieldWarn, fontSize = 11.sp)
+                                extEvalFiles.forEach { f ->
+                                    Row(
+                                        Modifier.fillMaxWidth().clickable(enabled = !extEvalBusy) {
+                                            extEvalBusy = true
+                                            extEvalMsg = "正在评估 ${f.name} …"
+                                            svScope.launch {
+                                                val msg = withContext(Dispatchers.IO) {
+                                                    runCatching {
+                                                        com.dsh.starpos.field.BundleReader.open(f).use { rd ->
+                                                            com.dsh.starpos.field.ExtrinsicEstimator.estimate(
+                                                                rd, com.dsh.starpos.android.CatalogHolder.catalog(context),
+                                                            )
+                                                        }
+                                                    }.fold({ est ->
+                                                        if (est.config == null) "评估未通过：${est.message}"
+                                                        else {
+                                                            val cur = ExtrinsicConfig.load(context)
+                                                            val diff = est.config.maxMappingDiffDeg(cur)
+                                                            "评估结果（未写入）：%.3f° · %d帧对 · 与当前映射差 %.2f°\n%s".format(
+                                                                est.config.angleDeg, est.pairsUsed, diff, est.message,
+                                                            )
+                                                        }
+                                                    }, { "评估异常：${it.message}" })
+                                                }
+                                                extEvalMsg = msg
+                                                extEvalBusy = false
+                                            }
+                                        }.padding(vertical = 4.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Text(f.name, color = Color(0xFFBFD0E8), fontSize = 11.sp, maxLines = 1)
+                                    }
+                                }
+                            }
+                        },
+                        confirmButton = { TextButton(enabled = !extEvalBusy, onClick = { showExtEval = false }) { Text("关闭") } },
                     )
                 }
                 if (showStarVertical) {
@@ -1226,6 +1205,14 @@ fun FieldScreen(onOpenCleanup: (() -> Unit)? = null) {
                                             if (svSelected.size == svPackages.size) "全不选" else "全选",
                                             color = FieldAccent, fontSize = 11.sp,
                                         )
+                                    }
+                                }
+                                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Text("星垂包范围：", color = Color(0xFF9AA5B8), fontSize = 10.sp)
+                                    listOf(20 to "最近20", 50 to "最近50", 100 to "最近100", 200 to "最近200").forEach { (n, label) ->
+                                        TextButton(enabled = !svBusy && svRange != n, onClick = { svRange = n; svSelected = emptySet() }) {
+                                            Text(label, color = if (svRange == n) FieldOk else FieldAccent, fontSize = 10.sp)
+                                        }
                                     }
                                 }
                                 if (svLoading) {
@@ -1423,6 +1410,44 @@ fun FieldScreen(onOpenCleanup: (() -> Unit)? = null) {
                                     )
                                 }
                                 Text("外参：${state.extrinsicText}", color = if (state.extrinsicText.startsWith("已载入")) FieldOk else FieldWarn, fontSize = 11.sp)
+                                val extExternal = File(
+                                    context.getExternalFilesDir(null) ?: context.filesDir,
+                                    ExtrinsicConfig.FILE,
+                                )
+                                if (extExternal.isFile) {
+                                    TextButton(
+                                        onClick = {
+                                            if (com.dsh.starpos.android.CalibrationProfiles.isActiveFrozen(context)) {
+                                                Toast.makeText(context, "当前 profile 已冻结，禁止导入覆盖外参", Toast.LENGTH_LONG).show()
+                                                return@TextButton
+                                            }
+                                            val cfg = runCatching { ExtrinsicConfig.load(extExternal) }.getOrNull()
+                                            if (cfg == null) {
+                                                Toast.makeText(context, "外部 extrinsic.json 无效或超过 15°", Toast.LENGTH_LONG).show()
+                                            } else {
+                                                val f = File(context.filesDir, ExtrinsicConfig.FILE)
+                                                runCatching {
+                                                    f.parentFile?.mkdirs()
+                                                    if (f.isFile) f.copyTo(
+                                                        File(f.parentFile, f.name + ".bak-before-import-" + System.currentTimeMillis()),
+                                                        overwrite = true,
+                                                    )
+                                                    f.writeText(cfg.toJson())
+                                                }.onSuccess {
+                                                    com.dsh.starpos.android.CalibrationProfiles.syncActiveFromFiles(context)
+                                                    controller.refreshPreflight(clockMonitor.status())
+                                                    Toast.makeText(
+                                                        context,
+                                                        "已导入外参 %.2f°；如星垂失效请重新导入/重拟星垂".format(cfg.angleDeg),
+                                                        Toast.LENGTH_LONG,
+                                                    ).show()
+                                                }.onFailure {
+                                                    Toast.makeText(context, "写入失败：${it.message}", Toast.LENGTH_LONG).show()
+                                                }
+                                            }
+                                        },
+                                    ) { Text("从外部 files/extrinsic.json 导入", color = FieldAccent, fontSize = 10.sp) }
+                                }
                                 val sv = runCatching { com.dsh.starpos.android.DeviceParams.starVertical(context) }.getOrNull()
                                 val svOn = appPrefs.getBoolean("star_vertical", true)
                                 val svDeg = sv?.magnitudeDeg ?: 0.0
@@ -1432,6 +1457,29 @@ fun FieldScreen(onOpenCleanup: (() -> Unit)? = null) {
                                     color = if (svOn && svDeg >= 0.005) FieldOk else FieldWarn,
                                     fontSize = 11.sp,
                                 )
+                                val svExternal = File(
+                                    context.getExternalFilesDir(null) ?: context.filesDir,
+                                    DeviceParams.STAR_VERTICAL_FILE,
+                                )
+                                if (svExternal.isFile) {
+                                    TextButton(
+                                        onClick = {
+                                            val sv = runCatching { StarVertical.load(svExternal) }.getOrNull()
+                                            if (sv == null || sv.magnitudeDeg > 15.0) {
+                                                Toast.makeText(context, "外部 star-vertical.json 无效或超过 15°", Toast.LENGTH_LONG).show()
+                                            } else {
+                                                val ok = StarVerticalTool.write(context, sv)
+                                                controller.refreshPreflight(clockMonitor.status())
+                                                Toast.makeText(
+                                                    context,
+                                                    if (ok) "已导入星垂 %.2f°（绑定当前外参）".format(sv.magnitudeDeg)
+                                                    else "星垂写入失败",
+                                                    Toast.LENGTH_LONG,
+                                                ).show()
+                                            }
+                                        },
+                                    ) { Text("从外部 files/star-vertical.json 导入", color = FieldAccent, fontSize = 10.sp) }
+                                }
                                 val biasEntry = runCatching { AccelBiasStore.load(context) }.getOrNull()
                                 Text(
                                     "IMU 零偏：" + (biasEntry?.let { b ->
@@ -1443,7 +1491,7 @@ fun FieldScreen(onOpenCleanup: (() -> Unit)? = null) {
                                         )
                                         "(%.1f, %.1f, %.1f) mg · 等效倾斜 %.2f°".format(mg[0], mg[1], mg[2], tilt) +
                                             if (b.calibrated) "" else " · 未标定（首次置零）"
-                                    } ?: "未标定（去「标定」标签做六位置法）"),
+                                    } ?: "未标定（去「标定」做任意姿态零偏拟合）"),
                                     color = if (biasEntry?.calibrated == true) FieldOk else FieldWarn,
                                     fontSize = 11.sp,
                                 )
@@ -1517,22 +1565,18 @@ fun FieldScreen(onOpenCleanup: (() -> Unit)? = null) {
                             }
                         }
                         "标定" -> {
-                            Text("标定（三件事，按顺序做一次即可）", color = FieldAccent, fontSize = 16.sp, fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold)
+                            Text("标定（外参 / 内参）", color = FieldAccent, fontSize = 16.sp, fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold)
                             Spacer(Modifier.height(6.dp))
                             Text(
-                                "① IMU 零偏（室内六位置）→ ② 外参（三脚架星空）→ ③ 内参（点阵，最后做）",
+                                "IMU 零偏已移至「设置 → IMU 加速度计零偏标定」：独立全屏页面，标定时不启用相机。" +
+                                    "本页做 ② 星空外参、③ 内参。",
                                 color = Color(0xFFBFD0E8), fontSize = 11.sp,
                             )
                             Spacer(Modifier.height(10.dp))
                             CalibEntry(
-                                title = "① IMU 零偏标定（六位置法）",
-                                desc = "手机按 6 个姿态各静置 15 s；室内桌面即可，不需要天空。标定后等效倾斜误差通常 <0.05°。",
-                                action = "开始零偏标定",
-                            ) { openSheet = null; showBiasCal = true }
-                            CalibEntry(
-                                title = "② 外参标定（星空手眼，需三脚架）",
-                                desc = "三脚架固定；每帧换角度（左右 3、俯仰 3、绕光轴滚转 2），停稳再拍；拍满 8 帧后本机离线估计，通过则自动写入。",
-                                action = "开始外参标定",
+                                title = "② 星空外参：采集（三脚架手眼，采集后自动评估；手动评估见②b）",
+                                desc = "三脚架固定；每帧换角度（左右 3、俯仰 3、绕光轴滚转 2），停稳再拍；采用 0.2 s 短曝光避免拖尾；拍满 8 帧后本机离线估计，通过则自动写入。",
+                                action = "开始采集并自动评估",
                             ) {
                                 openSheet = null
                                 if (permsGranted) {
@@ -1540,16 +1584,21 @@ fun FieldScreen(onOpenCleanup: (() -> Unit)? = null) {
                                         textureView,
                                         FieldSessionController.Spec(
                                             frames = 8,
-                                            exposureNs = 1_000_000_000L,
+                                            exposureNs = 200_000_000L,
                                             iso = if (state.maxIso > 0) state.maxIso else 3200,
                                             note = "EXTRINSIC_CALIBRATION",
-                                            estimateExtrinsic = true,
+                                estimateExtrinsic = true,
                                             manualCalibration = true,
                                         ),
                                         clock,
                                     )
                                 } else { pendingStart = true; permissionLauncher.launch(PERMISSIONS) }
                             }
+                            CalibEntry(
+                                title = "②b 星空外参：评估（从外参采集包列表选择）",
+                                desc = "只评估已采集的外参包：列表仅显示 ext- 或 EXTRINSIC 备注的包；评估结果先显示，不自动覆盖当前 profile（如需写入请用导入/Profile流程）。",
+                                action = "打开外参包评估列表",
+                            ) { openSheet = null; showExtEval = true }
                             CalibEntry(
                                 title = "③ 内参标定（点阵，手动 12 帧；最后做）",
                                 desc = "适用：相机模组维修/更换、对焦异常、内参来源不是 calibration（会直接影响星点位置与解算精度）。" +
@@ -1573,6 +1622,69 @@ fun FieldScreen(onOpenCleanup: (() -> Unit)? = null) {
                                 desc = "用本机已有星光包评估当前星垂；可直接导入 star-vertical.json，或用星图天顶与 IMU 天顶拟合后写入私有目录（自动备份旧值）。",
                                 action = "打开星垂工具",
                             ) { openSheet = null; showStarVertical = true }
+                            Spacer(Modifier.height(8.dp))
+                            Text(
+                                "非星空外参（实验框架：只采集打包，不在本机修改外参；回来离线分析后再决定是否写入）",
+                                color = FieldAccent, fontSize = 12.sp, lineHeight = 16.sp,
+                            )
+                            CalibEntry(
+                                title = "⑤ 垂线外参：采集（实验，手动 8 帧）",
+                                desc = "只采集不评估。暗背景挂两根细线/重物，间距 20–50cm；三脚架固定，每帧换俯仰/滚转并保持两线同框，停稳按「拍一帧」。" +
+                                    "固定 80ms/ISO1600，避免拖尾。只打包 cal 包，不自动改外参。",
+                                action = "开始采集垂线包",
+                            ) {
+                                openSheet = null
+                                if (permsGranted) {
+                                    controller.startCapture(
+                                        textureView,
+                                        FieldSessionController.Spec(
+                                            frames = 8, exposureNs = 80_000_000L, iso = 1600,
+                                            note = "PLUMB_CALIBRATION",
+                                            manualCalibration = true,
+                                            nonStarCalibration = "plumb",
+                                            calibLabel = "双铅垂线外参（实验，手动 8 帧）",
+                                            calibHint = "挂两根铅垂线（尽量垂直、间距 20–50cm）；三脚架固定，每帧换俯仰/滚转，两线同框、停稳按「拍一帧」。" +
+                                                "固定 80ms/ISO1600；拍 8 帧打包，不在本机改外参。",
+                                        ),
+                                        clock,
+                                    )
+                                } else { pendingStart = true; permissionLauncher.launch(PERMISSIONS) }
+                            }
+                            // 点阵板外参入口暂时隐藏：高精度水平面/PnP板布置尚不稳定，后续再决定
+                            if (false) CalibEntry(
+                                title = "⑥ 点阵板外参（实验，手动 8 帧；纸张尽量展平）",
+                                desc = "用同一张点阵板放 0.5–1.5m，纸张四角/边缘贴平固定；三脚架固定，每帧换角度/位置、停稳按「拍一帧」。" +
+                                    "固定 60ms/ISO800，避免拖尾。纸张未展平会限制精度；只打包 cal 包，不自动改外参。",
+                                action = "开始点阵板外参",
+                            ) {
+                                openSheet = null
+                                if (permsGranted) {
+                                    controller.startCapture(
+                                        textureView,
+                                        FieldSessionController.Spec(
+                                            frames = 8, exposureNs = 60_000_000L, iso = 800,
+                                            note = "DOTGRID_CALIBRATION",
+                                            manualCalibration = true,
+                                            nonStarCalibration = "dotgrid",
+                                            calibLabel = "点阵板外参（实验，手动 8 帧）",
+                                            calibHint = "点阵纸尽量展平、贴平固定（翘曲会带入外参误差）；板放 0.5–1.5m，每帧换角度/位置，停稳按「拍一帧」。" +
+                                                "固定 60ms/ISO800；拍 8 帧打包，不在本机改外参。",
+                                        ),
+                                        clock,
+                                    )
+                                } else { pendingStart = true; permissionLauncher.launch(PERMISSIONS) }
+                            }
+                            CalibEntry(
+                                title = "⑦ 垂线外参：评估（方案B，人工选线）",
+                                desc = "只评估已采集的 PLUMB 包；每帧按顺序粗点两根铅垂线的端点，算法在±20–120px模糊搜索最近的线脊、求消失点，与IMU重力拟合候选外参。" +
+                                    "只保存候选/独立备注，不自动覆盖当前外参；切换外参需成对处理星垂。",
+                                action = "打开垂线选线工具",
+                            ) { openSheet = null; onOpenPlumbTool?.invoke() }
+                            CalibEntry(
+                                title = "⑧ 成对 Profile（外参 + 星垂，冻结/切换/新星垂拟合）",
+                                desc = "管理多个互不混淆的外参+星垂配对；冻结后禁止改写；可在未激活的新外参 profile 上直接拟合星垂并验证，再由用户成对切换。",
+                                action = "打开成对 Profile 管理",
+                            ) { openSheet = null; onOpenProfiles?.invoke() }
                             Spacer(Modifier.height(10.dp))
                             Text("点阵图案（打印 A4，20 mm 间距，9×13 点）", color = FieldAccent, fontSize = 12.sp)
                             Text(

@@ -5,3 +5,5 @@
 *.csv text
 *.pdf binary
 *.bin binary
+*.bsp binary
+*.apk binary

@@ -40,10 +40,16 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.dsh.starpos.field.BundleReader
+import com.dsh.starpos.field.DelayedTimeSync
 import com.dsh.starpos.field.JointSolver
 import com.dsh.starpos.field.SessionJointAnalyzer
 import com.dsh.starpos.field.StarVertical
 import com.dsh.starpos.field.Utm
+import com.dsh.starpos.android.AndroidTimeSource
+import com.dsh.starpos.android.SharedPreferencesStore
+import com.dsh.starpos.android.TimeAudit
+import com.dsh.starpos.core.ClockMonitor
+import com.dsh.starpos.core.NtpClient
 import java.io.File
 import org.json.JSONObject
 import kotlinx.coroutines.Dispatchers
@@ -97,7 +103,12 @@ fun ResultsScreen(onBack: () -> Unit, onOpenSessions: () -> Unit, backEnabled: B
     var mixedLensOk by remember { mutableStateOf(false) }
     var manualMirror by remember { mutableStateOf(false) }
     var manualMirrorH by remember { mutableStateOf("0.4") }
+    var timeStatuses by remember { mutableStateOf<Map<String, DelayedTimeSync.TimeStatus>>(emptyMap()) }
+    var timeBusy by remember { mutableStateOf(false) }
+    var timeMsg by remember { mutableStateOf("") }
     var pendingExportJson by remember { mutableStateOf<String?>(null) }
+    // 默认使用当前 active profile；仅跨终端/历史数据复核时打开包内 calibration 快照
+    var useSnapshotCalibration by remember { mutableStateOf(false) }
     val exportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
         val json = pendingExportJson
         pendingExportJson = null
@@ -139,6 +150,21 @@ fun ResultsScreen(onBack: () -> Unit, onOpenSessions: () -> Unit, backEnabled: B
 
     fun selectedFiles() = pkgs.filter { it.file.name in selected }
 
+    // 结果页的时间检查点：只对勾选的包读 session.json；不遍历全部历史包。
+    LaunchedEffect(selected, active) {
+        if (!active) return@LaunchedEffect
+        timeMsg = ""
+        if (selected.isEmpty()) {
+            timeStatuses = emptyMap()
+            return@LaunchedEffect
+        }
+        val files = selectedFiles().map { it.file }
+        val bootId = TimeAudit.currentBootId(context)
+        timeStatuses = withContext(Dispatchers.IO) {
+            files.associate { f -> f.name to DelayedTimeSync.inspect(f, bootId) }
+        }
+    }
+
     fun runSolve(filesIn: List<File>, useTransfer: Boolean, single: Boolean = false) {
         if (running) return
         val files = filesIn
@@ -155,7 +181,9 @@ fun ResultsScreen(onBack: () -> Unit, onOpenSessions: () -> Unit, backEnabled: B
         status = "正在读取 ${files.size} 个包并提取观测…"
         scope.launch {
             val datas = withContext(Dispatchers.IO) {
-                files.map { f -> SessionJointAnalyzer.extract(context, f, if (starVertical) com.dsh.starpos.android.DeviceParams.starVertical(context) else null, treatAsMirror = manualMirror) }
+                // 参考系/岁差修复后旧包内 calibration 快照（旧外参5.669+旧星垂5.677）已失效；
+                // 结果页统一使用当前 active profile 的外参/星垂，避免快照覆盖修好的配置。
+                files.map { f -> SessionJointAnalyzer.extract(context, f, if (starVertical) com.dsh.starpos.android.DeviceParams.starVertical(context) else null, treatAsMirror = manualMirror, useSnapshotCalibration = useSnapshotCalibration) }
             }
             extracted = datas.associateBy { it.file.name }
             val obs = datas.flatMap { it.observations }
@@ -260,6 +288,7 @@ fun ResultsScreen(onBack: () -> Unit, onOpenSessions: () -> Unit, backEnabled: B
                     Text("无 GNSS 时无法自动判断地点；联合解算只允许同地点、同设备/同一套标定的包。", color = AppDim, fontSize = 10.sp)
                     CheckRow("这些包是同一地点（必须）", sameSite) { sameSite = it }
                     CheckRow("同一设备 / 同一套标定（迁移时必选）", sameDevice) { sameDevice = it }
+                    CheckRow("使用包内历史 calibration 快照（跨终端/历史复核时开启；默认使用当前配置）", useSnapshotCalibration) { useSnapshotCalibration = it }
                     Text(
                         "已选 ${selected.size} 包（解算时会读取每个包的真值与观测）",
                         color = AppAccent, fontSize = 11.sp,
@@ -288,6 +317,92 @@ fun ResultsScreen(onBack: () -> Unit, onOpenSessions: () -> Unit, backEnabled: B
                                 label = { Text("镜头高 H（m）", fontSize = 10.sp) },
                                 modifier = Modifier.width(150.dp),
                             )
+                        }
+                    }
+                    val selectedNow = selectedFiles()
+                    val checks = selectedNow.mapNotNull { timeStatuses[it.file.name] }
+                    val pendingTime = checks.filter { it.canDelay }
+                    if (selectedNow.isNotEmpty()) {
+                        if (checks.size < selectedNow.size) {
+                            Text("延迟对时检查：读取选中包…", color = AppDim, fontSize = 10.sp)
+                        } else {
+                            val delayedCount = checks.count { it.delayedApplied }
+                            val verifiedCount = checks.count { it.captureQuality == "verified_ntp" }
+                            val oldCount = checks.count { it.oldPackage }
+                            val restartedCount = checks.count { !it.oldPackage && !it.sameBoot }
+                            val parts = ArrayList<String>()
+                            if (pendingTime.isNotEmpty()) parts.add("待延迟对时 ${pendingTime.size}")
+                            if (delayedCount > 0) parts.add("已延迟对时 $delayedCount")
+                            if (verifiedCount > 0) parts.add("已核实 NTP $verifiedCount")
+                            if (restartedCount > 0) parts.add("重启过真值不可回推 $restartedCount")
+                            if (oldCount > 0) parts.add("旧包无 boot_id $oldCount")
+                            Text(
+                                "延迟对时检查：" + (if (parts.isEmpty()) "无时间审计信息" else parts.joinToString(" · ")),
+                                color = if (pendingTime.isNotEmpty()) AppWarn else AppDim,
+                                fontSize = 10.sp, lineHeight = 14.sp,
+                            )
+                            if (pendingTime.isNotEmpty()) {
+                                OutlinedButton(
+                                    enabled = !timeBusy && !running,
+                                    onClick = {
+                                        if (!timeBusy) {
+                                            timeBusy = true
+                                            timeMsg = "正在查询 NTP 并回推选中的离线包…"
+                                            val names = selectedNow.map { it.file.name }.toSet()
+                                            scope.launch {
+                                                val host = prefs.getString("ntp_host", "ntp.aliyun.com")
+                                                    ?: "ntp.aliyun.com"
+                                                val res = withContext(Dispatchers.IO) {
+                                                    runCatching { NtpClient.query(host, 2500) }.getOrNull()
+                                                }
+                                                if (res == null) {
+                                                    timeMsg = "失败：$host 无响应/不可达；未修改任何数据包"
+                                                } else {
+                                                    timeMsg = withContext(Dispatchers.IO) {
+                                                        runCatching {
+                                                            val syncElapsedNs = android.os.SystemClock.elapsedRealtimeNanos()
+                                                            val syncUtcMs = System.currentTimeMillis() + res.offsetMs
+                                                            val bootId = TimeAudit.currentBootId(context)
+                                                            val base = maxOf(5.0, res.rttMs / 2.0 + 1.0)
+                                                            val summary = DelayedTimeSync.applyToRecent(
+                                                                sessionsDir = root,
+                                                                syncBootId = bootId,
+                                                                syncElapsedNs = syncElapsedNs,
+                                                                syncUtcMs = syncUtcMs,
+                                                                syncOffsetMs = res.offsetMs,
+                                                                baseUncertaintyMs = base,
+                                                                ntpRttMs = res.rttMs,
+                                                                nowUtcMs = System.currentTimeMillis() + res.offsetMs,
+                                                                candidateNames = names,
+                                                            )
+                                                            runCatching {
+                                                                ClockMonitor(AndroidTimeSource(context), SharedPreferencesStore(context))
+                                                                    .recordSync(res.offsetMs)
+                                                            }
+                                                            "成功：NTP ${res.server}（偏差 ${res.offsetMs} ms，RTT ${res.rttMs} ms）\n" +
+                                                                summary.text + "\n已延迟对时的包请重新点「联合解算」/「单包解算」。"
+                                                        }.getOrElse { "失败：${it.message ?: it.javaClass.simpleName}" }
+                                                    }
+                                                    val bootId = TimeAudit.currentBootId(context)
+                                                    timeStatuses = withContext(Dispatchers.IO) {
+                                                        selectedNow.associate { f ->
+                                                            f.file.name to DelayedTimeSync.inspect(f.file, bootId)
+                                                        }
+                                                    }
+                                                }
+                                                timeBusy = false
+                                            }
+                                        }
+                                    },
+                                ) { Text(if (timeBusy) "延迟对时中…" else "延迟对时选中包（${pendingTime.size}）", fontSize = 11.sp) }
+                            }
+                            if (timeMsg.isNotBlank()) {
+                                Text(
+                                    timeMsg,
+                                    color = if (timeMsg.startsWith("成功")) AppOk else AppWarn,
+                                    fontSize = 10.sp, lineHeight = 14.sp,
+                                )
+                            }
                         }
                     }
                     Row {
@@ -650,13 +765,13 @@ private fun ErrorPlot(
     fun northOf(latDeg: Double, lonDeg: Double) = (latDeg - originLat) * mPerLat
     val estEast = eastOf(result.latDeg, result.lonDeg)
     val estNorth = northOf(result.latDeg, result.lonDeg)
-    val maxExtent = maxOf(
-        result.major95M * 1.4,
-        kotlin.math.hypot(estEast, estNorth) + result.major95M * 1.2,
+    val dataExtent = maxOf(
+        kotlin.math.hypot(estEast, estNorth) * 1.15,
         points.maxOfOrNull { p -> maxOf(kotlin.math.abs(eastOf(p.first, p.second)), kotlin.math.abs(northOf(p.first, p.second))) } ?: 0.0,
         truthLat?.let { t -> maxOf(kotlin.math.abs(eastOf(t, truthLon!!)), kotlin.math.abs(northOf(t, truthLon))) } ?: 0.0,
-        1_000.0,
     )
+    // 网格/比例尺按实际误差点自适应，不用形式椭圆撑大画布；小误差（km级）也能放大
+    val maxExtent = maxOf(dataExtent * 1.2, 100.0)
     Canvas(Modifier.fillMaxWidth().height(210.dp).padding(top = 6.dp)) {
         val cx0 = size.width / 2
         val cy0 = size.height / 2
@@ -670,11 +785,16 @@ private fun ErrorPlot(
         val cyA = cy0
         val axis = Color(0xFF2A3443)
         val grid = Color(0xFF1E2734)
-        for (i in -2..2) {
-            val x = cxA + i * half / 2
-            val y = cyA + i * half / 2
-            drawLine(grid, Offset(x, cyA - half), Offset(x, cyA + half), 1f)
-            drawLine(grid, Offset(cxA - half, y), Offset(cxA + half, y), 1f)
+        val gridM = niceScale(maxExtent / 2.5)
+        val gridPx = (gridM * scale).toFloat()
+        if (gridPx > 10f) {
+            val n = kotlin.math.floor((half / gridPx).toDouble()).toInt().coerceAtMost(12)
+            for (i in -n..n) {
+                val x = cxA + i * gridPx
+                val y = cyA + i * gridPx
+                drawLine(grid, Offset(x, cyA - half), Offset(x, cyA + half), 1f)
+                drawLine(grid, Offset(cxA - half, y), Offset(cxA + half, y), 1f)
+            }
         }
         drawLine(axis, Offset(cxA - half, cyA), Offset(cxA + half, cyA), 1.5f)
         drawLine(axis, Offset(cxA, cyA - half), Offset(cxA, cyA + half), 1.5f)

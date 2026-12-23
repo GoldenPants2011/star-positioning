@@ -51,11 +51,10 @@ object SyntheticSky {
         val camera = CameraIntrinsics.fromFov(scene.width, scene.height, scene.fovXDeg, scene.projection)
         val context = SkyContext.at(scene.utcMillis)
 
-        // 天顶方向（ICRS）：RA = GAST + 经度，Dec = 地心纬度
+        // 天顶方向（TOD）：RA = GAST + 经度，Dec = 天文/大地纬度（不是地心纬度）
         val latRad = scene.latDeg * DEG
         val lonRad = scene.lonDeg * DEG
-        val geocentricLat = atan((1 - WGS84_E2) * tan(latRad))
-        val zenith = V.fromRaDec(norm2pi(context.gast + lonRad), geocentricLat)
+        val zenith = V.fromRaDec(norm2pi(context.gast + lonRad), latRad)
 
         // 相机基：x=东, y=北, z=天顶，再叠加小角度倾斜
         val east = V.unit(V.cross(doubleArrayOf(0.0, 0.0, 1.0), zenith))

@@ -11,12 +11,12 @@ import kotlin.math.sqrt
 /**
  * 行星地心位置（Meeus 33 章 J2000 平均轨道根数 + 开普勒方程）。
  *
- * 用途：
- *  1. 黄昏/黎明"月亮 + 亮行星同框"两体定位（见 Moon.Sight 的多天体支持）；
- *  2. 预览里给识别到的亮天体注明名字（金星/木星/火星/土星）。
+ * 生产路径（APK 内置 DE440s）下 `geocentric` 会转发到 [com.dsh.starpos.astro.ephemeris.JplEphemeris]，
+ * 返回 ICRF/J2000 地心几何位置。上层需要 TOD 时不要直接调用本对象，应统一走
+ * [EphemerisProvider.planetGeocentricTod] / [EphemerisProvider.planetApparentTopocentric]。
  *
- * 精度：无摄动项，内行星约 1–3′、外行星约 5–20′。**标注够用**，
- * 做定位时会把这份误差计入观测 σ；要更准需上 VSOP87 截断。
+ * 下面的 J2000 平均根数 + 开普勒方程仅在 DE440s 缺失/损坏时作为旧模型回退：
+ * 无摄动项，内行星约 1–3′、外行星约 5–20′，只适合预览标注与粗略实验。
  */
 object Planets {
 
@@ -65,8 +65,11 @@ object Planets {
         return doubleArrayOf(-x / au, -y / au, -z / au)
     }
 
-    /** 行星地心位置（赤道坐标，J2000）。 */
+    /** 行星地心位置（ICRF/J2000 几何方向；DE440s 已安装时由 JPL 历表给出，否则旧根数模型）。 */
     fun geocentric(body: Body, utcMillis: Long): Moon.Ephemeris {
+        if (com.dsh.starpos.astro.ephemeris.JplEphemeris.isInstalled()) {
+            return com.dsh.starpos.astro.ephemeris.JplEphemeris.geocentric(body, utcMillis)
+        }
         val el = elements[body] ?: error("未实现：$body")
         val jd = 2440587.5 + utcMillis / 86_400_000.0
         val t = (jd - 2451545.0) / 36525.0

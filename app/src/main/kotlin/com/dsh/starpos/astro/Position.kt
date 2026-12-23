@@ -119,10 +119,12 @@ object PositionSolver {
     ): PositionResult {
         val warnings = ArrayList<String>()
         val z = V.unit(apply(rotation, upCam))
-        val decGeo = asin(z[2].coerceIn(-1.0, 1.0))
+        // z 是本地铅垂线（重力向上）方向在 TOD 中的向量；其赤纬就是天文纬度，
+        // 对 WGS84 近似为大地纬度，不能再做一次地心→大地转换（会固定北偏约 0.17°）。
+        val decRad = asin(z[2].coerceIn(-1.0, 1.0))
         val ra = norm2pi(atan2(z[1], z[0]))
         val lonRad = normPi(ra - context.gast)
-        val latRad = Geo.geodeticFromGeocentric(decGeo)
+        val latRad = decRad
 
         val latDeg = Math.toDegrees(latRad)
         val lonDeg = Math.toDegrees(lonRad)
@@ -148,4 +150,3 @@ object PositionSolver {
         )
     }
 }
-

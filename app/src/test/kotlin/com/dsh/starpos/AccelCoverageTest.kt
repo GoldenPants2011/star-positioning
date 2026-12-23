@@ -90,7 +90,7 @@ class AccelCoverageTest {
                 if (a < minAng) minAng = a
                 if (a > maxAng) maxAng = a
             }
-            println("u 向量两两夹角：%.1f°–%.1f°（覆盖张角越大越好，理想 >60°）".format(minAng, maxAng))
+            println("u 向量星对夹角：%.1f°–%.1f°（覆盖张角越大越好，理想 >60°）".format(minAng, maxAng))
         }
         val raw = rows.map { it.second }
         val corr = rows.map { it.third }

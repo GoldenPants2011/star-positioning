@@ -11,11 +11,14 @@ import com.dsh.starpos.astro.PlateSolver
 import com.dsh.starpos.astro.SyntheticScene
 import com.dsh.starpos.core.ClockStatus
 import com.dsh.starpos.field.BundleWriter
+import com.dsh.starpos.field.CalibrationSnapshot
 import com.dsh.starpos.field.CameraCaps
+import com.dsh.starpos.field.ExtrinsicConfig
 import com.dsh.starpos.field.FrameMeta
 import com.dsh.starpos.astro.MirrorGeometry
 import com.dsh.starpos.astro.Moon
 import com.dsh.starpos.astro.Planets
+import com.dsh.starpos.astro.EphemerisProvider
 import com.dsh.starpos.astro.SkyContext
 import com.dsh.starpos.astro.V
 import com.dsh.starpos.field.ImuRow
@@ -70,6 +73,10 @@ class FieldSessionController(private val context: Context) {
         val manualCalibration: Boolean = false,
         /** 内参标定也改手动逐帧（AE/AF 自动，但何时拍由用户决定） */
         val manualIntrinsic: Boolean = false,
+        /** 非星空外参采集框架：plumb=双铅垂线，dotgrid=点阵板；只打包，不自动改外参。 */
+        val nonStarCalibration: String? = null,
+        val calibLabel: String = "",
+        val calibHint: String = "",
         /** 水镜采集：记录是否启用水镜辅助与镜头高度，供离线水镜分析。 */
         val mirrorEnabled: Boolean = false,
         val mirrorHeightM: Double = 0.4,
@@ -137,6 +144,8 @@ class FieldSessionController(private val context: Context) {
         val calibShot: Int = 0,
         /** 标定总帧数（锁定后显示进度用） */
         val calibTotal: Int = 0,
+        val calibLabel: String = "",
+        val calibHint: String = "",
         /** 正在打包（最后一帧后到 zip 完成之间，禁止重复点击） */
         val packing: Boolean = false,
         /** 预览上要画的标记（归一化坐标 0..1）。 */
@@ -267,7 +276,7 @@ class FieldSessionController(private val context: Context) {
         data class Body(val name: String, val alt: Double, val az: Double, val ra: Double, val dec: Double)
         val list = ArrayList<Body>()
         runCatching {
-            val m = Moon.ephemerisAt(now)
+            val m = EphemerisProvider.moonGeocentricTod(now)
             list.add(
                 Body(
                     "月亮",
@@ -279,7 +288,7 @@ class FieldSessionController(private val context: Context) {
         }
         for (b in listOf(Planets.Body.VENUS, Planets.Body.JUPITER, Planets.Body.MARS, Planets.Body.SATURN)) {
             runCatching {
-                val e = Planets.geocentric(b, now)
+                val e = EphemerisProvider.planetGeocentricTod(b, now)
                 list.add(
                     Body(
                         b.chinese,
@@ -291,7 +300,7 @@ class FieldSessionController(private val context: Context) {
             }
         }
         runCatching {
-            val sun = Moon.sunEphemerisAt(now)
+            val sun = EphemerisProvider.sunGeocentricTod(now)
             list.add(
                 Body(
                     "太阳",
@@ -384,14 +393,15 @@ class FieldSessionController(private val context: Context) {
         data class B(val name: String, val alt: Double, val az: Double, val radiusRad: Double)
         val cand = ArrayList<B>()
         runCatching {
-            val m = Moon.ephemerisAt(now)
+            val m = EphemerisProvider.moonGeocentricTod(now)
             cand.add(B("月亮", Math.toDegrees(Moon.altitudeRad(site, m, now, gast)),
                 Math.toDegrees(Moon.azimuthRad(site, m, gast)), m.angularRadiusRad))
         }
         runCatching {
-            val s = Moon.sunEphemerisAt(now)
+            val s = EphemerisProvider.sunGeocentricTod(now)
             cand.add(B("太阳", Math.toDegrees(Moon.altitudeRad(site, s, now, gast)),
-                Math.toDegrees(Moon.azimuthRad(site, s, gast)), 0.00465))
+                Math.toDegrees(Moon.azimuthRad(site, s, gast)),
+                Math.atan(Moon.SUN_RADIUS_KM / s.distanceKm)))
         }
         val target = cand.filter { it.alt > 2.0 }.maxByOrNull { it.radiusRad * 1000 } ?: return null
         val hTrue = (magneticHeadingDeg + declinationDeg + 360.0) % 360.0
@@ -683,7 +693,7 @@ class FieldSessionController(private val context: Context) {
     /** 月亮模式提示：月亮高度/方位（需 GNSS 位置）+ 多历元采集提醒。 */
     private fun moonGuidance(detected: Int): String {
         val now = System.currentTimeMillis()
-        val ephem = runCatching { Moon.ephemerisAt(now) }.getOrNull()
+        val ephem = runCatching { EphemerisProvider.moonGeocentricTod(now) }.getOrNull()
             ?: return "月亮：星历不可用"
         val fix = runCatching { gnssRecorder.bestLive() }.getOrNull()
         val head = if (fix != null) {
@@ -706,6 +716,9 @@ class FieldSessionController(private val context: Context) {
         val cam = camera ?: return
         // 先取消旧循环（取消是协作式的，旧循环可能还在迭代 probeTracks）
         starProbeJob?.cancel()
+        // 新模式/新预览会话不沿用旧锁星轨迹，避免旧圆圈在重新捕获的前1秒仍留在错位
+        synchronized(probeLock) { probeTracks.clear() }
+        lastGoodMarksAtNs = 0L
         val gen = ++probeGeneration
         starProbeJob = scope.launch {
             while (isActive) {
@@ -728,6 +741,7 @@ class FieldSessionController(private val context: Context) {
                     // 时间一致性：只有连续 2 次检测到的天体才显示
                     // （三脚架上仍会因大气/云衰减抖动，单帧亮斑不可信）
                     synchronized(probeLock) {
+                    val seenThisRound = HashSet<Track>()
                     for (b in probe.blobs) {
                         val hit = probeTracks.minByOrNull {
                             (it.nx - b.nx) * (it.nx - b.nx) + (it.ny - b.ny) * (it.ny - b.ny)
@@ -738,13 +752,26 @@ class FieldSessionController(private val context: Context) {
                             hit.peak = b.peak
                             hit.hits++
                             hit.misses = 0
+                            seenThisRound.add(hit)
                         } else if (probeTracks.size < 12) {
-                            probeTracks.add(Track(b.nx, b.ny, 1, b.peak, 1, 0))
+                            val fresh = Track(b.nx, b.ny, 1, b.peak, 1, 0)
+                            probeTracks.add(fresh)
+                            seenThisRound.add(fresh)
                         }
                     }
-                    probeTracks.removeAll { ++it.misses >= 3 || it.hits <= 0 }
-                    // 只标画面里最亮的前 6 颗，编号固定 1..6（按亮度排序，不再无限增长）
-                    val brightest = probeTracks.filter { it.hits >= 2 }
+                    // 只有本轮没有命中的轨迹才累计 misses；此前在这里对所有轨迹
+                    // 无条件 ++misses，导致刚命中的轨迹 misses 也变成1，下面的
+                    // misses==0 过滤永远为空——界面上就完全没有锁星圆圈/编号。
+                    val itTrack = probeTracks.iterator()
+                    while (itTrack.hasNext()) {
+                        val t = itTrack.next()
+                        if (t !in seenThisRound) {
+                            t.misses++
+                            if (t.misses >= 2 || t.hits <= 0) itTrack.remove()
+                        }
+                    }
+                    // 只标当前仍在画面里、连续命中的前 6 颗；misses>0 的旧轨迹不再显示，避免圆圈留在空处/噪声上。
+                    val brightest = probeTracks.filter { it.hits >= 2 && it.misses == 0 }
                         .sortedByDescending { it.peak }
                         .take(6)
                     brightest.forEachIndexed { idx, t ->
@@ -776,12 +803,15 @@ class FieldSessionController(private val context: Context) {
                             val gast = SkyContext.at(now).gast
                             val isSun = _state.value.previewMode == 4 || probe.frameMean > 0.25f
                             val body = runCatching {
-                                if (isSun) Moon.sunEphemerisAt(now) else Moon.ephemerisAt(now)
+                                if (isSun) EphemerisProvider.sunGeocentricTod(now)
+                                else EphemerisProvider.moonGeocentricTod(now)
                             }.getOrNull()
                             if (body != null) {
                                 val altDeg = Math.toDegrees(Moon.altitudeRad(site, body, now, gast))
                                 val azDeg = Math.toDegrees(Moon.azimuthRad(site, body, gast))
-                                val rN = (Math.tan(body.angularRadiusRad) * cam.fx / 2048.0)
+                                val bodyRadiusRad = if (isSun) Math.asin((Moon.SUN_RADIUS_KM / body.distanceKm).coerceIn(-1.0, 1.0))
+                                else body.angularRadiusRad
+                                val rN = (Math.tan(bodyRadiusRad) * cam.fx / 2048.0)
                                     .toFloat().coerceAtLeast(0.004f)
                                 var detected: PreviewMark? = null
                                 val d = probe.disk
@@ -837,7 +867,7 @@ class FieldSessionController(private val context: Context) {
                             if (probe.disk != null) "已检测到日面" else "未检测到日面（对准/调曝光）",
                         )
                     else
-                        "找星：视场内 ${probe.count} 颗 · 预览 ${_state.value.starExpMs} ms" +
+                        "找星：候选 ${probe.starCandidateCount} 颗（锁定前6）· 原始亮点 ${probe.count} · 预览 ${_state.value.starExpMs} ms" +
                             "（取帧 ${probe.captureMs} ms + 检测 ${probe.analyzeMs} ms）",
                     previewMarks = if (keep) _state.value.previewMarks else marks,
                 )
@@ -973,16 +1003,30 @@ class FieldSessionController(private val context: Context) {
             _state.value = _state.value.copy(
                 manualCalib = true, calibLock = true, calibShot = 0,
                 calibTotal = spec.frames.coerceIn(1, 12),
+                calibLabel = spec.calibLabel,
+                calibHint = spec.calibHint,
             )
         } else {
-            _state.value = _state.value.copy(calibLock = false)
+            _state.value = _state.value.copy(calibLock = false, calibLabel = "", calibHint = "")
         }
         scope.launch {
             // 采集时的时间修正：NTP offset 只作用于墙钟→UTC 的映射，不碰 GNSS 真值。
             val utcOffsetMs = clock?.utcOffsetMs ?: 0L
             val utcUncertaintyMs = clock?.utcOffsetUncertaintyMs
                 ?: (clock?.clockUncertaintyMs ?: 30_000.0)
-            val timeSource = if (clock?.lastSyncUtcMs != null) "ntp" else "system"
+            // 网络不可用时（飞机模式/无网），即使以前对过时也属于离线外推，不能标成已核实 NTP。
+            val timeSource = when {
+                clock?.networkAvailable == false -> "offline"
+                clock?.lastSyncUtcMs != null -> "ntp"
+                else -> "system"
+            }
+            val timeQuality = when {
+                clock == null -> "unknown"
+                clock.networkAvailable && clock.lastSyncUtcMs != null && !clock.stale -> "verified_ntp"
+                clock.networkAvailable && clock.lastSyncUtcMs != null -> "ntp_extrapolated"
+                else -> "offline_unverified"
+            }
+            val bootId = TimeAudit.currentBootId(context)
             var cam: StarCamera? = null
             var imuRec: ImuRecorder? = null
             try {
@@ -1048,10 +1092,14 @@ class FieldSessionController(private val context: Context) {
 
                 // 等首个实时定位（最多 15 s），避免采集到的包没有真值；标定模式不需要
                 var waitedMs = 0L
-                if (spec.autoMode) {
+                if (spec.autoMode || spec.nonStarCalibration != null) {
                     _state.value = _state.value.copy(
                         phase = "CAPTURING",
-                        message = "标定采集（自动对焦/曝光），共 ${spec.frames} 张…",
+                        message = if (spec.nonStarCalibration != null) {
+                            "非星空标定采集（固定短曝光），共 ${spec.frames} 张…"
+                        } else {
+                            "标定采集（自动对焦/曝光），共 ${spec.frames} 张…"
+                        },
                         caps = caps,
                         intrinsics = intrinsics,
                         cameraLine = "camera=${cam.cameraId} ${caps.lensFacing} ${caps.hardwareLevel} ${w}×${h}",
@@ -1093,7 +1141,10 @@ class FieldSessionController(private val context: Context) {
                 }
                 delay(2_000) // 让 IMU 有足够静止样本，也避免刚开机的抖动
 
-                val index = CatalogHolder.index(context)
+                val liveEpochJd = runCatching {
+                    com.dsh.starpos.astro.SkyContext.at(System.currentTimeMillis()).jdTt
+                }.getOrDefault(com.dsh.starpos.astro.AstroTime.J2000)
+                val index = com.dsh.starpos.astro.SkyIndex(CatalogHolder.catalog(context), epochJd = liveEpochJd)
                 var liveSolver: PlateSolver? = null
                 // 与 Analyzer 一致：残差门限按像素尺度（广视场 1 px 可达 100″+）
                 val metas = ArrayList<FrameMeta>()
@@ -1250,7 +1301,7 @@ class FieldSessionController(private val context: Context) {
                             continue
                         }
                         // 内参标定（近距点阵）：点阵不是恒星，不做星图解算，也不显示"匹配失败"
-                        if (spec.autoMode && !spec.estimateExtrinsic) {
+                        if ((spec.autoMode && !spec.estimateExtrinsic) || spec.nonStarCalibration != null) {
                             val det2 = FrameAnalyzer.analyze(
                                 lum, meta.width, meta.height,
                                 thresholdSigma = com.dsh.starpos.field.FieldAnalyzer.REAL_THRESHOLD_SIGMA,
@@ -1263,7 +1314,11 @@ class FieldSessionController(private val context: Context) {
                                 psfAspect = 1.0,
                                 solved = false,
                                 matched = 0,
-                                hint = "内参帧（点阵）：不参与星图解算，共 ${det2.detections.size} 个点状结构",
+                                hint = when (spec.nonStarCalibration) {
+                                    "plumb" -> "垂线外参帧：不参与星图解算，共 ${det2.detections.size} 个点状结构"
+                                    "dotgrid" -> "点阵板外参帧：不参与星图解算，共 ${det2.detections.size} 个点状结构"
+                                    else -> "内参帧（点阵）：不参与星图解算，共 ${det2.detections.size} 个点状结构"
+                                },
                             )
                             qualities.add(quality)
                             _state.value = _state.value.copy(qualities = qualities.toList())
@@ -1358,6 +1413,23 @@ class FieldSessionController(private val context: Context) {
 
                 // 网络定位不是 GNSS 真值；只把本次 GPS/GNSS 实时定位写进包内真值。
                 val truthRow = gnssRec.bestLive()?.takeIf { it.trusted }
+                val biasMg = runCatching {
+                    AccelBiasStore.load(context)?.bias?.let { b ->
+                        doubleArrayOf(b[0] / 9.80665e-3, b[1] / 9.80665e-3, b[2] / 9.80665e-3)
+                    }
+                }.getOrNull()
+                val accelMapUsed = runCatching { AccelBiasStore.loadMap(context) }.getOrNull()
+                val calibration = runCatching {
+                    CalibrationSnapshot(
+                        capturedAtUtcMs = System.currentTimeMillis(),
+                        extrinsic = ExtrinsicConfig.load(context),
+                        starVertical = DeviceParams.starVertical(context),
+                        accelBiasMg = biasMg,
+                        accelMap = accelMapUsed,
+                        catalogLabel = runCatching { CatalogHolder.flavor(context).label }.getOrNull(),
+                        note = "采集时校准快照；分析时默认优先使用，不依赖目标终端私有参数",
+                    )
+                }.getOrNull()
                 val manifest = SessionManifest(
                     sessionId = dir.name,
                     createdAtUtcMs = System.currentTimeMillis(),
@@ -1388,6 +1460,9 @@ class FieldSessionController(private val context: Context) {
                         "device_to_camera" to "diag(1,-1,-1) rear camera（未做逐台外参标定）",
                         "lens_correction" to "off",
                         "note" to "M2 现场采集；相机路径已真机验证（2026-11-19）",
+                        "non_star_calibration" to (spec.nonStarCalibration ?: ""),
+                        "boot_id" to bootId,
+                        "time_quality" to timeQuality,
                         "gnss" to linkedMapOf(
                             "ok" to gnssOk,
                             "permission" to gnssRec.permissionLabel,
@@ -1416,12 +1491,18 @@ class FieldSessionController(private val context: Context) {
                     frames = metas,
                     // 记录采集时实际生效的 IMU 零偏/映射：离线分析若不知道这两项，
                     // 重力天顶会偏 ~1.4°，星位误差凭空多出 ~175 km（2026-11-24 查实）
-                    accelBiasMg = runCatching {
-                        AccelBiasStore.load(context)?.bias?.let { b ->
-                            doubleArrayOf(b[0] / 9.80665e-3, b[1] / 9.80665e-3, b[2] / 9.80665e-3)
-                        }
-                    }.getOrNull(),
-                    accelMap = runCatching { AccelBiasStore.loadMap(context) }.getOrNull(),
+                    accelBiasMg = biasMg,
+                    accelMap = accelMapUsed,
+                    calibration = calibration,
+                    timeAudit = linkedMapOf(
+                        "capture_boot_id" to bootId,
+                        "capture_time_source" to timeSource,
+                        "capture_time_quality" to timeQuality,
+                        "capture_utc_offset_ms" to utcOffsetMs,
+                        "capture_utc_uncertainty_ms" to utcUncertaintyMs,
+                        "capture_offline_hours" to (clock?.offlineHours ?: -1.0),
+                        "delayed_applied" to false,
+                    ),
                     // 真值只认本次会话的实时定位；没有就是 null，不用 last-known 冒充
                     gnssTruth = truthRow,
                 )
@@ -1431,6 +1512,7 @@ class FieldSessionController(private val context: Context) {
 
                 val zip = File(sessionsRoot, "${dir.name}.zip")
                 writer.zipTo(zip)
+                TimeAudit.recordPackage(context, zip.name, bootId)
                 _state.value = _state.value.copy(packing = false)
 
                 // 需要时立刻用这份包自标定外参（结果并入最终提示，不能被"已打包"覆盖）
@@ -1520,7 +1602,7 @@ class FieldSessionController(private val context: Context) {
                 // 相机保持打开：采集完继续显示预览，离开页面时由 close() 关闭
                 DiagLog.i("Ctl", "capture finished; rebuild preview epoch=${_state.value.previewEpoch + 1}")
                 _state.value = _state.value.copy(
-                    manualCalib = false, calibLock = false,
+                    manualCalib = false, calibLock = false, calibLabel = "", calibHint = "",
                     cameraStatus = camera?.previewStatus ?: "未打开",
                 )
                 // 采集后：部分机型（本机实测）仍会冻结 TextureView；最可靠的做法是
@@ -1640,19 +1722,6 @@ class FieldSessionController(private val context: Context) {
         scope.cancel()
     }
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 

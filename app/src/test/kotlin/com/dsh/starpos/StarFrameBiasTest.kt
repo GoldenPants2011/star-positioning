@@ -61,7 +61,7 @@ class StarFrameBiasTest {
         val decGeo = asin(z[2].coerceIn(-1.0, 1.0))
         val ra = atan2(z[1], z[0])
         val lon = normPi(ra - gast)
-        val lat = Geo.geodeticFromGeocentric(decGeo)
+        val lat = decGeo
         return Math.toDegrees(lat) to Math.toDegrees(lon)
     }
 

@@ -36,8 +36,24 @@ object ExtrinsicEstimator {
         }
         val intr = reader.manifest.intrinsics
             ?: return ExtrinsicEstimate(null, 0, 0.0, "缺少内参，无法解算")
+        // 手眼标定要求短曝光（0.1–0.25 s）：1 s 长曝光在转动中会拖尾，
+        // 星点/IMU 时间关系被模糊，解出的“外参”可能错误并触发星垂失效。
+        val tooLong = metas.filter { it.exposureNs > 300_000_000L }
+        if (tooLong.isNotEmpty()) {
+            val maxMs = tooLong.maxOf { it.exposureNs } / 1_000_000.0
+            return ExtrinsicEstimate(
+                null, 0, 0.0,
+                "曝光过长（%d 帧，最大 %.0f ms）：手眼标定必须用 0.1–0.25s 短曝光；已拒绝自动写入".format(
+                    tooLong.size, maxMs,
+                ),
+            )
+        }
         val imu = reader.readImu()
         val orientation = reader.manifest.camera?.sensorOrientation ?: 90
+        val epochJd = metas.firstOrNull()?.let {
+            com.dsh.starpos.astro.SkyContext.at(it.utcMs).jdTt
+        } ?: com.dsh.starpos.astro.AstroTime.J2000
+        val epochIndex = SkyIndex(catalog, epochJd = epochJd)
 
         // 逐帧解姿态；顺手剔除"曝光期间在动"的帧（标定必须用三脚架/固定支撑）
         val solved = ArrayList<Pair<FrameMeta, Array<DoubleArray>>>()
@@ -54,7 +70,7 @@ object ExtrinsicEstimator {
             val f = reader.loadFrame(m.index)
             val cam = intr.toCameraIntrinsics(f.width, f.height)
             val solver = PlateSolver(
-                SkyIndex(catalog), cam,
+                epochIndex, cam,
                 triangleMagLimit = com.dsh.starpos.astro.StarSolveParams.triangleMag(cam),
                 maxResidualArcsec = max(60.0, 2.0 * 206264.8 / cam.fx),
             )

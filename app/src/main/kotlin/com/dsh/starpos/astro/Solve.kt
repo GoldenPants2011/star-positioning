@@ -71,6 +71,8 @@ class PlateSolution(
     val rmsArcsec: Double,
     val attitudeSigmaDeg: Double,
     val matches: List<StarMatch>,
+    /** 星对向量夹角的一致性审计（独立于星图三角识别/Wahba 主求解）。 */
+    val starPairAudit: StarPairGeometry.StarPairAudit? = null,
 )
 
 /**
@@ -159,7 +161,7 @@ class PlateSolver(
         }
 
         // 图像侧三角形：
-        //  (a) 最亮的若干颗星两两组合 —— 它们几乎必然在星表索引内，最可靠；
+        //  (a) 最亮的若干颗星星对组合 —— 它们几乎必然在星表索引内，最可靠；
         //  (b) 每颗星与最近邻的组合 —— 增加覆盖率，但在稀疏/暗星场里可能落空。
         val imageTriangles = ArrayList<Triangle>(512)
         val brightCount = min(12, usable.size)
@@ -307,6 +309,7 @@ class PlateSolver(
             rmsArcsec = rmsDeg * 3600.0,
             attitudeSigmaDeg = sigmaDeg,
             matches = matches,
+            starPairAudit = runCatching { StarPairGeometry.audit(rot, camList, skyList, weights = weights) }.getOrNull(),
         )
     }
 
@@ -333,8 +336,6 @@ class PlateSolver(
     }
 
 }
-
-
 
 
 

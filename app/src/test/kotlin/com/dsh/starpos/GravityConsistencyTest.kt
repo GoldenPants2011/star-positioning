@@ -71,10 +71,10 @@ class GravityConsistencyTest {
                     val truthRow = reader.readGnss().lastOrNull()
                     val latRad = Math.toRadians(truthRow?.lat ?: 0.0)
                     val lonRad = Math.toRadians(truthRow?.lon ?: 0.0)
-                    val geocentricLat = Math.atan((1.0 - 0.00669437999014) * Math.tan(latRad))
+        val geodeticLat = latRad
                     val zenith = V.fromRaDec(
                         ((ctx.gast + lonRad) % (2 * Math.PI) + 2 * Math.PI) % (2 * Math.PI),
-                        geocentricLat,
+            geodeticLat,
                     )
                     val axis = V.unit(apply(sol.rotation, doubleArrayOf(0.0, 0.0, 1.0)))
                     val elevFromR = Math.toDegrees(asin(V.dot(axis, zenith).coerceIn(-1.0, 1.0)))
@@ -91,4 +91,3 @@ class GravityConsistencyTest {
         }
     }
 }
-

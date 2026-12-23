@@ -312,6 +312,10 @@ class SessionManifest(
     val accelBiasMg: DoubleArray? = null,
     /** 采集时实际使用的加速度计映射矩阵（9 个数，行优先）。 */
     val accelMap: DoubleArray? = null,
+    /** 采集时的外参/星垂/零偏快照；旧包为 null，分析时回退本机配置。 */
+    val calibration: CalibrationSnapshot? = null,
+    /** 时钟审计：boot_id、采集时质量、回网后的延迟对时记录。 */
+    val timeAudit: Map<String, Any?>? = null,
     val schema: Int = 1,
 ) {
     fun toMap(): Map<String, Any?> = linkedMapOf(
@@ -329,6 +333,8 @@ class SessionManifest(
         "gnss_truth" to gnssTruth?.toMap(),
         "accel_bias_mg" to accelBiasMg?.toList(),
         "accel_map" to accelMap?.toList(),
+        "calibration" to calibration?.toMap(),
+        "time_audit" to timeAudit,
     )
 
     fun toJson(): String = JsonText.write(toMap())
@@ -354,6 +360,8 @@ class SessionManifest(
                     ?.mapNotNull { (it as? Number)?.toDouble() }?.takeIf { it.size == 3 }?.toDoubleArray(),
                 accelMap = (root["accel_map"] as? List<*>)
                     ?.mapNotNull { (it as? Number)?.toDouble() }?.takeIf { it.size == 9 }?.toDoubleArray(),
+                calibration = root["calibration"]?.asMapOrNull()?.let { CalibrationSnapshot.fromMap(it) },
+                timeAudit = root["time_audit"]?.asMapOrNull(),
                 schema = root.int("schema", 1),
             )
         }

@@ -50,8 +50,11 @@ fun StarPosApp() {
     var tab by remember { mutableStateOf(AppTab.HOME) }
     var showSelfCheck by remember { mutableStateOf(false) }
     var showLogs by remember { mutableStateOf(false) }
+    var showBiasCal by remember { mutableStateOf(false) }
     var showPresets by remember { mutableStateOf(false) }
     var showCleanup by remember { mutableStateOf(false) }
+    var showPlumbTool by remember { mutableStateOf(false) }
+    var showProfiles by remember { mutableStateOf(false) }
     val prefs = remember { context.getSharedPreferences("starpos", android.content.Context.MODE_PRIVATE) }
     var night by remember { mutableStateOf(prefs.getBoolean("night", false)) }
     var colorAssist by remember { mutableStateOf(prefs.getBoolean("color_assist", false)) }
@@ -68,10 +71,17 @@ fun StarPosApp() {
                 SelfCheckScreen(onBack = { showSelfCheck = false })
             } else if (showLogs) {
                 LogBrowserScreen(onBack = { showLogs = false })
+            } else if (showBiasCal) {
+                // 独立全屏标定页：不组合 FieldScreen/相机预览；从设置页进入。
+                BiasCalibrationScreen(onBack = { showBiasCal = false })
             } else if (showCleanup) {
                 CleanupScreen(onBack = { showCleanup = false })
             } else if (showPresets) {
                 PresetScreen(onBack = { showPresets = false })
+            } else if (showPlumbTool) {
+                PlumbCalibrationScreen(onBack = { showPlumbTool = false })
+            } else if (showProfiles) {
+                ProfilesScreen(onBack = { showProfiles = false })
             } else {
                 Column(Modifier.fillMaxSize().statusBarsPadding()) {
                     Box(Modifier.weight(1f).fillMaxWidth()) {
@@ -94,7 +104,11 @@ fun StarPosApp() {
                                     onOpenCapture = { tab = AppTab.CAPTURE },
                                     onOpenSessions = { tab = AppTab.SESSIONS },
                                 )
-                                AppTab.CAPTURE -> FieldScreen(onOpenCleanup = { showCleanup = true })
+                                AppTab.CAPTURE -> FieldScreen(
+                                    onOpenCleanup = { showCleanup = true },
+                                    onOpenPlumbTool = { showPlumbTool = true },
+                                    onOpenProfiles = { showProfiles = true },
+                                )
                                 AppTab.SESSIONS -> SessionsScreen(onOpenResults = { tab = AppTab.RESULTS }, onOpenCleanup = { showCleanup = true })
                                 AppTab.SETTINGS -> SettingsScreen(
                                     nightMode = night,
@@ -105,6 +119,7 @@ fun StarPosApp() {
                                         prefs.edit().putBoolean("color_assist", it).apply()
                                     },
                                     onOpenSelfCheck = { showSelfCheck = true },
+                                    onOpenBiasCalibration = { showBiasCal = true },
                                     onOpenLogs = { showLogs = true },
                                     onOpenPresets = { showPresets = true },
                                     onOpenCleanup = { showCleanup = true },
@@ -481,4 +496,3 @@ private fun guidanceCn(r: SolveResult): String = when (r.reason) {
     "LOW_CONFIDENCE" -> "这次不太靠谱：换个更暗、更开阔的地方再试。"
     else -> if (r.isFix()) "已定位。想更准的话：把手机放稳别动，多拍几张。" else "再试一次。"
 }
-

@@ -2,6 +2,8 @@
 
 package com.dsh.starpos.field
 
+import com.dsh.starpos.astro.EphemerisProvider
+
 import android.content.Context
 import com.dsh.starpos.android.AccelBiasStore
 import com.dsh.starpos.android.CatalogHolder
@@ -104,7 +106,13 @@ object SessionJointAnalyzer {
         return inferred
     }
 
-    fun extract(context: Context, file: File, starVertical: StarVertical? = null, treatAsMirror: Boolean = false): SessionData {
+    fun extract(
+        context: Context,
+        file: File,
+        starVertical: StarVertical? = null,
+        treatAsMirror: Boolean = false,
+        useSnapshotCalibration: Boolean = true,
+    ): SessionData {
         val kind = kindOf(file)
         if (kind == "ext" || kind == "cal") {
             return SessionData(file, kind, "", null, null, null, emptyList(), null, "该类型包不参与自动解算（标定包）")
@@ -125,12 +133,16 @@ object SessionJointAnalyzer {
                         if (g.isEmpty()) null else Triple(g.sumOf { it.lat } / g.size, g.sumOf { it.lon } / g.size, g.sumOf { it.accuracyM } / g.size)
                     }
                     val catalog = CatalogHolder.catalog(context)
+                    val snapshot = if (useSnapshotCalibration) reader.manifest.calibration else null
+                    val ext = if (snapshot != null) snapshot.extrinsic else ExtrinsicConfig.load(context)
+                    val sv = if (snapshot != null) snapshot.starVertical else starVertical
                     // 老包 manifest 没有记录加速度零偏/映射：必须把本机已标定的兜底值传进去，
                     // 否则重力天顶会系统偏 ~1.4°，星光单包可差 200 km 量级。
-                    val bias = AccelBiasStore.load(context)?.bias
-                    val map = AccelBiasStore.loadMap(context)
+                    val bias = if (snapshot != null) snapshot.accelBiasMg?.let(::biasMps2)
+                        else AccelBiasStore.load(context)?.bias
+                    val map = if (snapshot != null) snapshot.accelMap else AccelBiasStore.loadMap(context)
                     val analysis = FieldAnalyzer.analyze(
-                        reader, catalog, ExtrinsicConfig.load(context), starVertical,
+                        reader, catalog, ext, sv,
                         accelBiasOverride = bias, accelMapOverride = map,
                     )
                     val fixes = analysis.frames.mapNotNull { f ->
@@ -174,7 +186,8 @@ object SessionJointAnalyzer {
                     ?: return SessionData(file, kind, "", null, null, null, emptyList(), null, "包内没有内参")
                 val orientation = reader.manifest.camera?.sensorOrientation ?: 90
                 val imu = reader.readImu()
-                val extrinsic = ExtrinsicConfig.load(context)
+                val snapshot = if (useSnapshotCalibration) reader.manifest.calibration else null
+                val extrinsic = if (snapshot != null) snapshot.extrinsic else ExtrinsicConfig.load(context)
                 val cap = reader.manifest.capture
                 val mirrorOn = (cap["mirror_enabled"] as? Boolean) ?: false
                 val mirrorH = (cap["mirror_height_m"] as? Number)?.toDouble()
@@ -190,7 +203,14 @@ object SessionJointAnalyzer {
                 val isSun = kind == "sun" ||
                     (reader.manifest.note ?: "").contains("SUN", true) ||
                     (reader.manifest.note ?: "").contains("太阳")
-                AccelBiasStore.load(context)?.let { FieldAnalyzer.accelBias = it.bias }
+                // 日月分支此前只认目标终端的 zero-bias；现在同样优先包内快照/清单，保证跨终端复现。
+                val biasFromPackage = snapshot?.accelBiasMg ?: reader.manifest.accelBiasMg
+                val biasEff = if (snapshot != null) snapshot.accelBiasMg?.let(::biasMps2)
+                    else biasFromPackage?.let(::biasMps2) ?: AccelBiasStore.load(context)?.bias
+                val mapEff = if (snapshot != null) snapshot.accelMap
+                    else reader.manifest.accelMap ?: AccelBiasStore.loadMap(context)
+                FieldAnalyzer.accelBias = biasEff
+                FieldAnalyzer.accelMap = mapEff
                 // HDR 日月包：长曝光帧用于背景/土星/HDR 合成，月面/日面通常过曝；
                 // 只用最短曝光帧做圆面拟合，避免把长曝光帧的假圆面混进高度观测。
                 val frameMetas = reader.frameMetas()
@@ -199,7 +219,10 @@ object SessionJointAnalyzer {
                     if (minExpNs != null && meta.exposureNs > minExpNs * 3) continue
                     val f = runCatching { reader.loadFrame(meta.index) }.getOrNull() ?: continue
                     val cam = intr.toCameraIntrinsics(f.width, f.height)
-                    val grav = FieldAnalyzer.gravityAt(imu, meta, orientation, extrinsic = extrinsic)
+                    val grav = FieldAnalyzer.gravityAt(
+                        imu, meta, orientation, extrinsic = extrinsic,
+                        accelBias = biasEff, accelMap = mapEff,
+                    )
                     if (!grav.valid) continue
                     val up = V.unit(grav.upCam)
                     if (treatMirror) {
@@ -216,7 +239,7 @@ object SessionJointAnalyzer {
                             )
                             val ephemAlt = site?.let { st ->
                                 val ctx = SkyContext.at(meta.utcMs)
-                                val ep = if (isSun) Moon.sunEphemerisAt(meta.utcMs) else Moon.ephemerisAt(meta.utcMs)
+                                val ep = if (isSun) EphemerisProvider.sunGeocentricTod(meta.utcMs) else EphemerisProvider.moonGeocentricTod(meta.utcMs)
                                 Math.toDegrees(Moon.altitudeRad(st, ep, meta.utcMs, ctx.gast))
                             }
                             mirrorFrames.add(
@@ -310,7 +333,7 @@ object SessionJointAnalyzer {
             if (!grav.valid) continue
             val up = V.unit(grav.upCam)
             val uCam = V.unit(cam.unproject(fit.cx, fit.cy))
-            val moon = Moon.ephemerisAt(meta.utcMs)
+            val moon = EphemerisProvider.moonGeocentricTod(meta.utcMs)
             val gast = SkyContext.at(meta.utcMs).gast
             // 站心月亮方向：地心矢量减去观测者地心矢量（约 1° 视差，旧实现漏了）
             val rEarthKm = 6378.137
@@ -335,7 +358,7 @@ object SessionJointAnalyzer {
             val obs = ArrayList<TwoBody.Obs>()
             obs.add(TwoBody.Obs(meta.utcMs, gast, moon.raRad, moon.decRad, moon.distanceKm, uCam, 0.05))
             for (body in listOf(Planets.Body.MARS, Planets.Body.JUPITER)) {
-                val ep = Planets.geocentric(body, meta.utcMs)
+                val ep = com.dsh.starpos.astro.EphemerisProvider.planetGeocentricTod(body, meta.utcMs)
                 val pix = cam.project(apply(invR, V.fromRaDec(ep.raRad, ep.decRad))) ?: continue
                 val cand = det.detections.minByOrNull { d -> Math.hypot(d.x - pix[0], d.y - pix[1]) } ?: continue
                 val dist = Math.hypot(cand.x - pix[0], cand.y - pix[1])
@@ -445,4 +468,8 @@ object SessionJointAnalyzer {
         }
         return if (bx < 0) null else bx.toDouble() to by.toDouble()
     }
+
+    /** mg（设备系）→ m/s²，与 FieldAnalyzer 的 manifest 零偏换算保持一致。 */
+    private fun biasMps2(mg: DoubleArray): DoubleArray =
+        doubleArrayOf(mg[0] * 9.80665e-3, mg[1] * 9.80665e-3, mg[2] * 9.80665e-3)
 }

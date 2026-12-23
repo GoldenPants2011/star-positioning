@@ -158,7 +158,10 @@ object Precession {
             0.000028596 * t * t * t * t - 0.0000002904 * t * t * t * t * t).arcsecToRad()
         val theta = (2004.191903 * t - 0.4294934 * t * t - 0.04182264 * t * t * t -
             0.000007089 * t * t * t * t - 0.0000001274 * t * t * t * t * t).arcsecToRad()
-        return mul3(r3(-z), r2(theta), r3(-zeta))
+        // 正向 ICRS/J2000 → MeanDate（本文件 r3/r2 已带 Meeus 反向约定：
+        // r3(a)=rotZ(-a), r2(a)=rotY(-a)）。旧式 r3(-z),r2(theta),r3(-zeta)
+        // 得到的是该矩阵的转置（反岁差），会引入约 0.7° 指向误差。
+        return mul3(r3(zeta), r2(-theta), r3(z))
     }
 
     /** 章动矩阵：当日平赤道 → 真赤道。 */

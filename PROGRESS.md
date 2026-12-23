@@ -415,7 +415,7 @@ app needs to declare the normal permission HIGH_SAMPLING_RATE_SENSORS.
 - **残差上限剔除假星群**：假匹配的内点能凑够 4–10 颗，但 RMS 常 >60″，真解在 15″ 量级 → `maxResidualArcsec` 默认 60″。
 - **`triangleMagLimit` 可调**：窄视场/深星表需要放宽（否则三角形全由图像里看不见的暗邻居构成）。
 - **早退阈值 10 → 25 个内点**：避免第一个"凑够 10 个"的假解提前收工。
-- **已回滚的尝试**：给星表侧加"最亮 20 颗两两组合"→ 会挤占三角形桶容量（每桶上限 64），反而把真三角形挤掉，
+- **已回滚的尝试**：给星表侧加"最亮 20 颗星对组合"→ 会挤占三角形桶容量（每桶上限 64），反而把真三角形挤掉，
   宽场样本从能解变成解不出。**不要再加**。
 
 ### 15.7 对合成基线的影响（已重测）
@@ -2641,7 +2641,7 @@ asinh 拉伸是天文摄影的标准做法（SharpCap、Siril 均提供，见
 - **原始垂直误差 2.2–3.1°**，加现有 2.81° 外参后 **0.10–0.72°（均值 0.464°）**；
 - `u`（重力在相机系）协方差特征值 **0.037 / 0.077 / 0.886** —— 严重各向异性：
   绝大多数姿态几乎同一个方向；
-- `u` 两两夹角最大 **56°**，还有若干 0.0°（重复姿态）。
+- `u` 星对夹角最大 **56°**，还有若干 0.0°（重复姿态）。
 
 **结论**：这组数据足以证明"误差随指向变化"，但**不够做 12 参数标定**（覆盖张角要 ≥90°，特征值要更均衡）。
 下一步要么补拍"俯仰从 20° 到 85° 均匀分布 + 2–3 个滚转角"，要么等水镜做好后用水镜+月亮做真值（不受光污染限制）。
@@ -5580,3 +5580,611 @@ r_pred = u_direct − 2(u_direct·n)n            // 应在水平面下方
   - 星垂安全闸 / 矩阵映射门闸纯逻辑。
 - 顺带修正：`GnssRow.trusted` 排除 `gps:last-known`，capture 真值改用 `trusted`。
 - 全量单测通过（63 个测试类，0 失败）。
+
+## 167. 跨终端校准快照 + 飞机模式延迟对时（0.9.102）
+
+- `session.json` 新增 `calibration` 快照：外参矩阵/指纹、星垂 dt/指纹、IMU 零偏/map、内参、星表标签；
+- `SessionJointAnalyzer.extract` 默认优先用包内快照（星光/日月均如此）；旧包回退目标终端私有参数；
+- 日月分支补上 manifest/快照 bias/map，修复跨终端只认目标机 `AccelBiasStore` 的缺口；
+- 捕获 manifest 新增 `time_audit`（boot_id、time_quality、offline 外推）与 `capture.boot_id`；无网时帧 `time_source=offline`；
+- 新增 `DelayedTimeSync`：
+  - 回网后同 boot_id 的 NTP 真 UTC 沿 `elapsedRealtime` 回推帧 UTC；
+  - 只改 `session.json` 的 UTC/time_audit，原始帧/IMU/GNSS 不变，备份 `.time.bak`；
+  - 重启/boot_id 不同、旧包无 boot_id 拒绝自动回推；已核实 NTP/已延迟跳过；
+  - 不确定度 = NTP 基础 + 30 ppm 漂移界；
+- 设置 → 高级新增「离线采集延迟对时」；使用说明新增「跨终端解算与延迟对时（飞机模式）」6 条；
+- 新增 `CrossTerminalTimeTest`；文档 `docs/cross-terminal-and-airplane-mode.md`。
+
+## 168. 延迟对时真机验证 + 候选索引（0.9.103/0.9.104）
+
+- 生成 `field-inbox/delayed-time-test-20261219.zip`：boot_id 与手机当前启动一致，墙钟/UTC 人为 +90s，帧时间源 offline；
+- 真机（0.9.103）点击「离线采集延迟对时」：
+  - 原 `utc_exposure_mid_ms=1797684674464` → `1797684580523`，变化 -93.94 s（+90s 人为偏置 + 测试机时钟约 3.94s 差）；
+  - 校正值与 `post_sync` 单调时钟公式一致；`time_source=delayed`，`delayed_applied=true`；
+  - 原始 `sensor_timestamp_ns` 不变；
+- 性能优化：
+  - 采集完成时 `TimeAudit.recordPackage` 在当前 boot 索引登记 zip 文件名；
+  - 延迟对时优先只处理当前 boot 登记的候选包；仅旧版本/无索引时回退全量扫描；
+- 设置页反馈文本移到按钮上方，避免被底部导航遮挡。
+
+## 169. 结果页延迟对时检查点（0.9.105）
+
+- `DelayedTimeSync.inspect`：只读 session.json，返回 boot/quality/delayed/frame time_source 与是否可延迟；
+- ResultsScreen：
+  - 勾选包后自动加载时间检查（只检查选中的包，不遍历全部）；
+  - 显示待延迟/已延迟/已核实/重启过/旧包数量；
+  - 有可延迟包时显示「延迟对时选中包」按钮，NTP 后仅处理选中包，完成后提示重新解算；
+- 首页使用说明增加第 7 条结果页检查点说明。
+- 真机（0.9.105）用 `test-delayed-time-20261219.zip` 验证：
+  - 勾选后结果页显示「延迟对时检查：待延迟对时 1」；
+  - 点「延迟对时选中包（1）」后只扫描选中 1 包，更新 1；状态变为「已延迟对时 1」；
+  - 保存 UTC 1797687138958 → 1797687044894（-94.064s，+90s 人为偏置 + 测试机时钟约 4s 差）；time_source=delayed。
+
+## 170. 采集页相机参数固定（0.9.106）
+
+- 根因：FieldScreen 切 Tab 后离开组合，局部 remember 全部回到默认；FieldSessionController 也重新创建，用户选的相机/模式丢失；
+- 将以下参数持久化到 `field_ui` 并在进入采集页时恢复：
+  - frames、exposure_ns、iso；
+  - preview_mode、camera_id；
+  - HDR、水镜辅助/高度；
+- 恢复顺序：先恢复相机/模式/水镜，再打开预览，避免先开默认相机；
+- 相机参数变更由 LaunchedEffect 自动写入；重进 App 也保留。
+
+## 171. 12/21 外参包/星垂失效排查 + 预览锁星对齐（0.9.107/0.9.108）
+
+- 新数据：
+  - `ext-cam0-session-20261221-042336.zip`（0.9.106，8 帧，1s/ISO3188）：用于手眼不合适；原自动解 5.28° 外参并写入，星垂被自动失效；
+  - `sun-cam0-session-20261220-103614.zip`：有用；太阳高度残差 旧外参 +2.909° / 新 5.28° +3.446° / Dec07 1.37° −0.119°；支持 1.37° 为 12 月纪元候选。
+- 星垂失效原因：不是误操作；外参标定包自动写入新外参，按设计失效旧星垂。但这是错误自动写入：
+  - 采集预设把外参标定曝光硬编码为 1s，和手眼要求的 0.1–0.25s 冲突；
+  - 新外参 5.28° 在旧星光会话上明显变差（如 034851 16→229km、000444 33→195km），新包误差也变大；
+  - 修复：1) 外参标定预设改为 0.2s 短曝光；2) `ExtrinsicEstimator` 拒绝任何 >300ms 曝光的手眼包并拒绝自动写入。
+- 恢复设备旧参数：
+  - 预检面板新增「从外部 files/extrinsic.json 导入」「从外部 files/star-vertical.json 导入」；
+  - 已写入旧外参 `two-body-refit-20261121`（5.67°）和旧星垂 5.68°；真机重开预检确认二者生效。
+- 预览锁星：
+  - 根因：探测用单帧原始亮度，增强预览用多帧堆叠/背景归一化；可见暗星在单帧过不了阈值，噪声尖峰/热像素反而在堆叠画面里看不见但能成轨迹；
+  - 修复：`StarCamera` 缓存与增强显示同一份全幅堆叠亮度供 probe 检测，堆叠时阈值 6σ→5σ；控制器只显示当前仍命中（misses==0）的轨迹，misses>=2 移除，避免旧圈留在空处。
+
+## 172. 非星空外参采集入口框架（0.9.109）
+
+- 标定面板新增两个实验入口（只采集打包，**不自动解算/不修改外参**）：
+  - ⑤ 双铅垂线外参：manual 8 帧，固定 80ms/ISO1600，note `PLUMB_CALIBRATION`，`capture.non_star_calibration=plumb`；
+  - ⑥ 点阵板外参：manual 8 帧，固定 60ms/ISO800，note `DOTGRID_CALIBRATION`，`capture.non_star_calibration=dotgrid`；
+- 两种模式跳过 GNSS 等待/星图解算质量提示，使用手动「拍一帧」，包名 cal-*，结果页不会当普通观测自动解；
+- 点阵板入口明确提示纸张需尽量展平，当前先按实验采集，回来再分析展平误差；
+- State 增加 calibLabel/calibHint，手动标定卡片显示各自说明；首页使用说明新增「非星空外参（实验：垂线/点阵板）」。
+- 尚未实现垂线消失点/点阵板 PnP 解算器；等实拍包回来后按数据实现与优化。
+
+## 173. 首批非星空外参数据检查（2026-12-21）
+
+- 已拉取并检查：
+  - `cal-cam0-session-20261221-140058.zip`：`PLUMB_CALIBRATION`，8×80ms/ISO1600；
+  - `cal-cam0-session-20261221-140418.zip`：`DOTGRID_CALIBRATION`，8×60ms/ISO800；
+- IMU：两包各帧附近 gyro 均值 ≤0.0005 rad/s，静止稳定；各帧姿态有差异，但 0–2 帧基本同姿态；
+- 垂线：两根亮细线可见，但背景为褶皱窗帘，存在大量相近的竖向褶线，自动线检测容易被干扰；建议换纯色哑光背景重拍（或先用更亮的粗线做二分类）；
+- 点阵：8 帧点阵板均入画，四角贴胶带，纸张外观较平；原型阈值检测每帧约 93–118 个候选暗点（理论 117 点），数量上足够 PnP，但自动点阵排序/单应仍需调；点阵在画面中偏大且局部有反光/阴影，纸张真实翘曲需等 PnP 残差量出来；
+- 手机采集时 IMU 静止但帧间大间隔手持移动；若点阵板确实平放在地面/水平面，可直接用 PnP 板平面法向作为重力参考，不必只靠长时间积分陀螺；
+- 当前 App 仍只有采集框架，尚未实现垂线/点阵解算。
+
+## 174. 第二轮非星空数据检查（2026-12-21）
+
+- 更正：上一版检查时提取脚本把两个包的缩略图文件名写反，误判为“入口/元数据互换”；
+  直接按 zip 读帧确认：
+  - `cal-cam0-session-20261221-143310.zip`：`DOTGRID_CALIBRATION`，实际是**点阵板**（地面、铜块压边、8 帧多视角）；
+  - `cal-cam0-session-20261221-144209.zip`：`PLUMB_CALIBRATION`，实际是**仰拍双铅垂线**（天花板/墙面背景、两根亮线明显、姿态变化大）；
+  - 即数据与入口标签一致，是检查脚本缩略图命名错误。
+- 实际点阵包（143310）：8 帧均能看到板，铜块压边、视角比第一批更多；部分帧板更小、有反光和遮挡边缘，但仍具备点阵检测/PnP 条件。
+- 实际垂线包（144209）：仰角明显、两根线清晰、8 帧重力方向变化大，背景比第一批窗帘干净很多；有望做竖直线/消失点检测。
+- 仍待实现垂线消失点、点阵排序与 PnP；上述判断仅为数据检查。
+
+## 175. 第二轮数据解算试算（2026-12-21）
+
+- 点阵包 143310（实际 `DOTGRID_CALIBRATION`）：
+  - OpenCV `findCirclesGrid` 成功 5/8 帧（0/2/4/6/7），每帧 117 点；帧 1/3/5 自动检测待调；
+  - 9×13×20mm 板 PnP（IPPE，内参 2048×1536）重投影 RMS 0.58–1.07px，中位 0.49–0.87px（这 5 帧纸张平面性不错）；
+  - 用“板平放在地面 ⇒ 板法向≈重力”与 IMU 重力配准：
+    - 修正候选约 1.32°（rx≈−0.303°, ry≈−1.281°, rz≈+0.037°）；
+    - 候选对 5 帧法向残差 0.08–0.35°；
+    - Dec07 手眼 1.37° 残差 0.28–0.54°；当前旧外参 3.4–5.4°；
+    - 矩阵映射差：候选 vs 当前旧 ≈6.0°（中位4.9°），候选 vs Dec07 ≈0.6–0.7°；
+  - 强烈支持 12 月纪元真实外参在 **1.3°附近**，旧 5.67° 对此数据不对；地面是否水平仍假设未验证。
+- 垂线包 144209（实际 `PLUMB_CALIBRATION`）：
+  - top-hat+Hough 原型在帧0–5选出两根线，帧6/7自动选线失败；
+  - 由两线消失点得相机系重力方向，与 IMU 配准候选约 1.23°，残差 0.24–0.46°；
+  - 但候选方向与 Dec07/dotgrid 候选方向差约 2°，说明线选择/背景干扰导致轴向不稳；
+  - 对 Dec07 残差 0.6–1.1°、旧外参 1.4–2.3°；方向上也偏向 Dec07 而非旧值，但不如点阵结论强。
+- 结论：两类非星空数据都指向“12月外参≈1.3°，不是旧5.67°”；点阵证据最强。暂不改设备参数；需更多点阵帧/更稳垂线提取并补星垂重拟。
+
+## 176. 点阵候选外参对数据包的误差检查（2026-12-21）
+
+- 用点阵候选（约1.317°，含地面未完全水平约0.1–0.3°的假设误差）跑实际数据包：
+  - Dec07 纯星空包 + 旧星垂 5.68°：中位 **51.4 km**（旧外参+旧星垂 51.0 km；Dec07 手眼1.37°+旧星垂 4.8 km）；
+  - Dec07 纯星空包 + 星垂0：中位 **57.4 km**（旧外参0：123.1 km；Dec07 手眼0：98.2 km）；
+  - 12/20 太阳包：高度残差均值 **−0.269°**（旧外参 +2.909°；Dec07 手眼 −0.119°）；
+  - 11 月星光：混合/变差（003438 94→139km、034851 19→106km、000444 38→77km、202453 140→67km），仍跨纪元。
+- 结论：
+  - 点阵候选能解释太阳高度和板平面，但用到纯星空时仍差（约51 km），比 Dec07 1.37° 差很多；
+  - 差距对0.5–0.7°外参误差非常敏感；地面0.1–0.3°倾角、仅5帧PnP/轴向误差都可能贡献；
+  - **当前最佳候选仍是 Dec07 手眼1.37°**（对 Dec07 星光4.8 km、太阳−0.119°），点阵候选仅作为交叉验证，暂不写入设备；
+  - 仍需同纪元星包精化/重拟星垂后再决定配置。
+
+## 177. 固定1.37°外参的星垂折中扫描（2026-12-21）
+
+- 诊断：固定 Dec07 手眼 1.37°，dt 从“补偿旧映射的1.39°”线性扫到“旧 dt 5.68°”（11 个点），看 Nov/Dec 是否同时小误差；
+- 结果（Dec07 中位 / Nov 5包合并中位 / Nov 均值）：
+  - dt≈1.39°（补偿旧映射）：Dec 55.6 km / Nov中位 38.1 km / 均值 61.9 km；
+  - dt≈0.96°：Dec 50.5 / Nov 35.3 / 60.5；
+  - dt≈0.90°：Dec 45.3 / Nov 44.6 / 62.0；
+  - dt≈1.26°：Dec 40.2 / Nov 59.5 / 65.8；
+  - dt≈2.42°：Dec 29.9 / Nov 73.4 / 77.8；
+  - dt≈5.68°（旧 dt）：Dec 4.8 / Nov 139.0 / 132.6；
+- 没有 dt 能让 Nov/Dec 同时小误差：Dec 单调偏好大 dt（接近旧dt），Nov 偏好小 dt；折中点仍有一边 40–55 km；
+- 说明这是纪元差异/参数耦合，不是再细扫三轴网格能解决的；联合拟合会把纪元差吸收成伪 dt，不能当验证通过；应保留分纪元配置，或等新纪元足够星包重拟星垂。
+
+## 178. “按月纪元”假设的再审计假设（2026-12-21）
+
+- 更可疑的不是温度，而是参数化/标定来源：
+  1. 星光支路只观测到组合 `M_ext·M_dev·R_dt`，固定数据无法同时独立识别外参与 dt；旧 dt 5.68° 是在旧外参 5.67° 下拟合的，会吸收旧外参误差；旧外参 5.67° 自身来自饱和月亮 HDR 两体拟合（当时已注“待不饱和数据复核”），是独立证据中的离群值；Dec07 手眼 1.37°、点阵 PnP 1.32°、Dec20 太阳 −0.119° 三者相互支持；
+  2. 固定外参 1.37° 时，Nov 数据可被更小的 dt≈1° 拟合到中位 35km 左右（与旧外参+旧 dt 相当），所以 Nov 数据并不强制旧外参；Dec07 单个指向的单会话对 dt 三轴约束不全，不能用来证明“物理 dt 变了”；
+  3. 星垂是经验修正，不是硬件常数：旧 Nov 包 app 0.9.11/0.9.48、曝光 1s、无 manifest bias；Dec07 包 app 0.9.93、曝光 500ms、有 bias；曝光/拖尾/PSF/星点质心/版本算法变化都可能进入经验 dt；
+  4. 下一步应固定 ext=1.37，在 Nov 多朝向会话上重新自由拟合 dt（不是沿用旧 dt），再在 Dec 新短曝光多朝向星包上留出验证；若 dt 回到现实中且两月都能解释，则“按月纪元”是旧外参/旧 dt 耦合造成的假象。
+
+## 179. 固定1.37°外参的自由dt联合验证（2026-12-21）
+
+- 固定 ext=1.37°，用与 StarVerticalTool 相同的新月天顶/重力配对点在 Nov 5 个多朝向包（29帧）上自由拟合 dt；
+- 结果：
+  - Nov-all：dt=(0.250, −0.070, 0.033)°，模长0.262°，星图天顶RMS 0.649°（零dt 0.834°）；LOO 5个会话子集均为同一 dt，稳定；
+  - Dec-only（5帧一个指向）：选到旧 dt=(2.974,−0.034,−4.835)°，R2残差0.401°（零dt 0.7°）；
+  - Nov+Dec 联合拟合：仍选 dt≈0.262°（被29个Nov点主导），Dec D1中位75km；
+- 实际定位误差（ext=1.37）：
+  - 用 Nov-fit dt：Nov 003438 149km、034851 107km、202453 80km、000444 81km；Dec07 75km；
+  - 用旧dt：Nov 136–177km，Dec07 4.8km；
+- 即：**在1.37°下自由拟合 Nov 并不会恢复旧的 Nov 低误差；Nov 更偏好接近0的dt，且自由拟合甚至无法让 Nov 位置回到旧外参+旧dt水平**；Dec 单指向偏好旧dt；联合拟合无法兼顾；
+- 因此“旧星垂只是旧外参补偿”的假设不能单独解释全部现象；问题仍未定论，下一步需要看 Nov 旧外参来源（两体）、旧包版本/曝光、新短曝光多朝向 Dec 星包。
+
+## 180. 已有数据审计报告（2026-12-21，无新采集）
+
+- 新增 `docs/existing-data-audit-20261221.md`；
+- 重跑 `ExtrinsicFromTwoBodyTest`：旧外参 5.67° 下 11 个 HDR 包两体天顶 vs IMU 天顶残差仍 1.57–1.84°；再加 1.79°修正才到 RMS0.10°；历史 §87 已记录月亮 2ms 仍饱和、月土角距系统偏小约0.50°；旧外参未由不饱和数据复核；
+- 包元数据核对：Nov 旧包 0.9.11/0.9.48、曝光1s、无 manifest bias；Dec07 星光 0.9.93、500ms、有 bias；GNSS 真值位置/精度/提供商正常；
+- 自由 dt（ext1.37）结果见 §179；Nov 多朝向自由拟合稳定偏好 dt≈0.26°、Dec07 单指向偏好旧 dt；无单一 dt 同时解释两月；
+- 审计结论：最优先怀疑旧外参来源（饱和月亮两体）与星垂经验补偿；星垂仅按天顶 RMS 自动写入有风险（可能天顶更齐但定位更差）；继续离线审计两体链、老包版本/曝光、拟合目标；不扫折中 dt。
+
+## 181. 已有数据四项续审（2026-12-21）
+
+- 两体审计 `TwoBodyCandidateAuditTest`：11个HDR包月亮2ms全饱和(clipped116–132 px)，月土角距系统偏小−0.49–−0.53°；旧ext残差1.57–1.84°，cand1.37残差1.30–1.47°；两体数据不能判定外参；旧5.67由有偏数据外推；
+- 修复 `StarVerticalTool.fit` 遗漏 ICRS→TOD 岁差/章动：原先用ICRS的R转置直接作用TOD天顶，约0.35°；改为 `rotTod=P*R`；自由拟合测试同步；修复后Nov自由dt仍≈0.262°、RMS0.929(零1.107)，Dec旧dt RMS0.153；位置误差不变，非主因但需保留；
+- `StarVerticalTool` 自动写入新增 `positionReasons`：整体中位/均值及逐包中位不得退化；新增 `StarVerticalGateTest` 3项；快测通过；
+- `LegacyStarQualityAuditTest`：Nov稳定帧 gravity sigma~0.06–0.2°、星解RMS75–105″，与Dec相当；排除Nov晃动/拖尾/星解失败；Nov系统偏移仍未解释；
+- 新诊断测试已加入快测排除表；审计报告 `docs/existing-data-audit-20261221.md` 增补§7–§11；未改手机/安装包。
+
+## 182. 旧包原始帧/元数据对照（2026-12-21）
+
+- 对比 Nov 0.9.11/0.9.48 与 Dec07 0.9.93：设备/相机能力/内参/RAW16 2048×1536 帧格式/sensor_orientation90/device_to_camera 字符串/zoom/ois/focus/IMU~461.5Hz/GNSS truth 均一致；未发现旋转、裁剪、换镜头、时钟域错误；
+- 差异只有 app 版本、曝光1s vs0.5s、Dec07 clock uncertainty497ms/offline4.55h（对天顶影响~0.002°）、旧包无 manifest bias（差~1mg≈0.06°）；
+- 逐会话自由dt（ext1.37）：Nov 003438选旧dt RMS1.225，020344 dt0.262 RMS0.997，034851 dt0.262 RMS0.964，202453 dt0.262 RMS0.432，000444 dt0.262 RMS0.842；Dec07旧dt RMS0.153；
+- 结论：Nov各会话均系统偏离，不是单个坏会话；格式/元数据正常，差异更可能来自旧app版本采集实现/传感器读取或实际物理变化；审计报告增补§12–§14。
+
+## 183. 历史代码与Dec可辨识性验证（2026-12-21）
+
+- git 历史重写后最早v0.9.88；可查v0.9.93（Dec07版本）源码与11-20旧StarCamera反编译片段；v0.9.93→HEAD 的 DeviceFrame/Position/Precession 未改，Analyzer星光定位公式未改（差异主要日/月/两体改用utcMs、融合、StarVerticalTool），StarCamera差异只预览探测/堆叠；旧0.9.11/0.9.48完整采集源码不可得，仍是未验证项；
+- 星垂拟合可辨识性（H=JᵀJ，σ=星图天顶RMS）：
+  - Dec-only 5点：特征值[4.9e-12,1.52e-3,1.52e-3]，最弱方向1σ≈68973°（零约束），其余±3.91°；最弱方向(0.392,−0.037,−0.919)；
+  - Nov-all 29点：特征值[2.32e-4,8.61e-3,8.84e-3]，最弱1σ≈61°，其余10°/9.9°；最弱方向(0.520,−0.031,−0.854)；
+  - Dec选到旧dt是初值包含旧dt+退化方向的假象；Nov/Dec的物理dt数值当前都不能当真；Dec只能做位置误差测试集，需更多不同指向星包；
+- 审计报告增补§15–§16；版本升0.9.110-M2(versionCode162)，已构建签名release并 `adb install -r` 成功（sha256 E8F83F57D1CAF48CF5838CB88D213118F4D43167180428EE880D91F6DB9E1CE5），未推送。
+
+## 184. 修复星垂拟合模长二次弧度→度转换（0.9.111）
+
+- 下游移植反馈命中的真实 bug：`StarVerticalTool.fit` 的 `best` 已在度空间（起点/步长均为度），却又 `Math.toDegrees(sqrt(Σbest²))`，5.68° 被算成约325°，触发 `>15°` 门限导致 `fit` 恒返回 null；
+- 修复：新增 `dtMagnitudeDeg(deg)` 纯函数，直接返回度欧氏范数；`fit` 使用它；新增回归测试断言 5.68°→5.68° 且 ≤15° 门限，并验证二次转换会得到>300°；
+- `StarVerticalGateTest` 通过；构建并安装 `0.9.111-M2`（versionCode163，sha256 3887D82B79F74046EA0291FA258E3902B11692E7E770EC3FF8C6E4B4C100B532）；未推送。
+
+## 185. 锁星指示消失根因 + 12/22 凌晨单帧星包（0.9.112）
+
+- 锁星指示根因：`startStarProbe` 匹配后对所有轨迹无条件 `++it.misses`，刚命中的轨迹 misses 也变1；下方显示条件却是 `hits>=2 && misses==0`，因此永远为空。修复：用 `seenThisRound` 只给本轮未命中的轨迹累计 misses/移除；新轨迹加入 seen；命中轨迹保持 misses=0；
+- 12/22 00:50–01:00 手机新增 24 个 star 单帧包（app 0.9.111，500ms/ISO1600，同地点）：
+  - 14/24 帧星解有效；10 帧无效（拖尾3：005033/005142/005758；星解失败3：005237/005254/005827；匹配不足3：005316/005722/005945；NOT_STATIC1：005651）；
+  - 当前旧配置（5.67/5.68）：有效帧中位59.7km/均值74.3km；1.37°+旧星垂：中位235.8km/均值235.9km；新数据当前更支持旧配置，不改手机参数；
+  - 前3个包：005013 有效36km；005033、005142 均 TRAILING（与拍后移动一致）；后续仍因无锁星辅助出现拖尾/解算失败；
+- 绿色相机/定位图标：不是权限索取。字段诊断日志显示每次采集结束 `camera.close()` 后重建 TextureView/重开预览（0.9.111 diag 47次 destroyed/48次 available、48次 aim monitor restart），且每次采集 `GnssRecorder.start()` → finally `stop()`；Android 隐私指示随硬件开关闪烁。权限只在首次进页面申请并持久保留；
+- 构建安装 `0.9.112-M2`（versionCode164，sha256 731C9C4005FCE990CCD9490A8049185DD9840545F52FA677B94E191FEC9E63DC）；未推送。
+
+## 186. 12/22 单帧星包中拍到月亮的帧（2026-12-22）
+
+- 24个star单帧中9帧含月亮：005033(过曝315px/拖尾无效)、005420、005438、005556、005827(过曝92px/星解失败)、005846、005906、005926、005945(过曝92px/匹配不足)；
+- 6帧可拟月亮（拟合半径33–38px vs 期望7px，均明显过曝）：
+  - 旧外参5.67°月亮高度残差：+0.48,+1.07,+1.26,+1.42,+2.10,+2.59°（RMS≈1.64°，随采集时间升高）；
+  - 候选1.37°：+0.34,+0.25,−0.22,−0.12,−0.14,−0.19°（均值≈−0.01°，RMS≈0.22°），明显支持1.37°；
+  - 6帧星位旧配置误差35/48/58/60/90/140 km，与无月亮有效8帧（20/30/36/38/88/115/125/157）中位59 vs 63km，无显著额外恶化；
+- 3个过曝月亮帧全部无效；即月亮过曝会造成单帧无效，但有效帧的星位误差与月亮出现无强相关；月亮外参路径本身支持1.37°（不需星垂），与星光旧配置的矛盾仍未解决。
+
+## 187. 12/22 单帧星包仰角/滚转/误差向量与未对时检查（2026-12-22）
+
+- 14个有效帧按IMU姿态：仰角约59.9–62.1°为低组（7帧，roll≈−85°或−124°），66.6–67.9°为高组（7帧，roll≈−165°）；
+- 低组误差[37,158,38,20,48,60,140]中位48.2km/均值71.5；高组[125,88,31,35,58,90,115]中位88.3/均值77.4；Pearson(|err|,alt)=0.11、Spearman=0.16，弱相关；高仰角与roll≈−165°完全混杂，不能单独归因仰角；
+- 误差分解：北向均值+7.8km(sd39.7)，东向均值−60.9km(sd45.5)——主要系统性偏西；roll各组de均值约−51~−93km，均偏西；
+- 未对时检查：0.9.111新包clock.offline_hours≈38.3h、stale=true、utc_uncertainty_ms≈4137–4155ms、utc_offset_ms≈−331ms；若61km全归因时差，需要约151s时钟误差，与元数据记录的4.1s不确定度不符，也可能是旧外参/星垂在新指向下的系统偏西；
+- 月亮高度在候选1.37°下残差RMS0.22°也说明GAST/时间没有分钟级错误；忘对时需下次注意并建议复核实际时钟，但不能单独解释本次几十km误差。
+
+## 188. 12/22 单帧星包实际天区指向覆盖（2026-12-22）
+
+- 用星解 rotation（camera→TOD）+ GNSS/GAST 求相机光轴本地方位：14个有效帧覆盖方位约115°–349.5°（ESE→S→W→NW→N），**方位0°–110°（N→NE→E）无任何有效帧**；Gap约125°，与用户说东北天区几乎看不到星、没采集一致；005651 az98.3因NOT_STATIC无效、005316 az141.8因匹配4颗无效；
+- 所有有效帧的星位误差仍以偏西为主（de−0.1~−154km），在已覆盖的ESE/S/W/NW/N方向整体偏西，并非只有东北方向才偏；
+- 判断：东北没有有效样本 → 该方向无法独立验证/约束星垂与外参，覆盖缺口使方位相关误差与全局偏西无法区分；但“没拍东北”不是偏西的直接物理原因，已覆盖方向同样偏西说明主要仍是全局系统项（外参/星垂/时间）；需要下次补NE/E（或用更暗星/其它手段确认可解星）并在同一仰角/滚转下验证。
+
+## 189. 12/22 高质量单帧星点实际/解算赤经赤纬标注（2026-12-22）
+
+- 选出4个高质量包：005013（8匹配/RMS56.9″/36.5km/alt59.9）、005334（6/77.5″/37.9km/60.9）、005357（11/104.1″/20.3km/61.1）、005846（6/96.7″/34.8km/67.4，含月亮）；
+- 每包取最亮5颗匹配星，新增 `StarPointAnnotationExportTest` 导出实际星表J2000 RA/Dec、像素→内参→折射(外参/IMU upCam)→姿态R解算ICRS RA/Dec、单星残差及帧指向；
+- 产物 `docs/diagnostics/20261222-star-points/`：4张标注图+2×2汇总+points.csv+frames.csv+README；示例单星残差：005013 5.7–95.8″、005334 2.6–144.0″、005357 29.0–184.4″、005846 50.1–151.0″；星点姿态残差多为几十~百余角秒，远小于帧位置几十km对应的度级系统偏差；
+- 说明：单星解算RA/Dec依赖内参/像素/折射(外参+IMU upCam)/星图姿态R，星垂不直接改单星RA/Dec；帧位置偏差主要来自外参+IMU+星垂转换，而不是星表匹配残差。
+
+## 190. 锁星仍不好用：圆圈画到建筑上（0.9.113）
+
+- 0.9.112 后新拉取02:33–02:51共45个star单帧（app 0.9.112）及02:44:24截图；
+- 跟踪 bug 已修复（圆圈出现），但截图放大可见编号1/2/3/5等落在左侧建筑/亮纹理上，而不是右侧星点；
+- 根因：`StarCamera.analyzeProbe` 将检测按绝对 peak 排序取前6；真实夜空里建筑/灯牌/金属亮纹理的峰值压过暗星，且旧过滤面积上限401/宽高比2.5过宽；
+- 修复：候选必须 aspect<2.0、area 2..40、非饱和；在探测亮度图上取点周围 1–1.5R、R=max(5,2*sqrt(area)) 的环形背景，要求背景均值≤0.28、标准差≤0.10、peak≥bg+0.06；按“peak−背景”排序取前6；
+- 用 024357 原始帧降采样模拟：99个检测经新过滤保留7个小面积暗背景候选，前6多为真实星点/右上亮星，建筑大块纹理被剔除；
+- 构建安装 `0.9.113-M2`（versionCode165，sha256 247D84D8C8CCED495443DA4E867488F35F3262AAE68129ADC60E05D0E8E3D30C）；未推送。
+
+## 191. 12/22 02:33–02:51 高ISO单帧批次质量（2026-12-22）
+
+- 手机最新45个star包（app0.9.112）实际 manifest：每包1帧，**曝光250 ms、ISO3188、RAW16 2048×1536**，`requested_iso=3188`、`exposure_clamped=false`；不是500ms/ISO12800（预览显示过250ms/ISO12800，但落盘实际为250ms/ISO3188）；
+- FieldAnalyzer（旧配置5.67/5.68）结果：有效仅8/45（17.8%）；PLATE_SOLVE_FAILED21、TOO_FEW_MATCHED_STARS10、TRAILING_DETECTED6、OK8；
+- 8个有效帧误差：105,166,84,62,29,9155,28,153 km；中位105.1km、均值1222.9km（被024456的9155km极端离群拉高；剔除后均值约89.6、中位84km）；024456检测539、匹配5、RMS87.5″但定位9155km，属不可信匹配；
+- 后段（约02:42后）单帧检测常达100–988、最大PSF长条42–48，星点噪声/拖尾/过曝严重，拖尾拒绝与解算失败明显增多；前段检测仅9–39，多数星不足/匹配失败；
+- 结论：该批次不适合用于标定；250ms实际曝光偏短、ISO3188下噪声大，后期大量噪声/拖尾。建议回到500ms–1s、ISO1600–3188、每个指向多帧（≥3）并先对时；不要用预览显示的ISO12800/实际250ms判断参数。
+
+## 192. 今晚有效星包重拟外参/星垂试算（2026-12-22）
+
+- 选用今晚有效帧：A批00:50批14帧（500ms/ISO1600，14/14星解有效）+ B批02:33批7帧（剔除024456的9155km离群后，有效7帧），共21帧；固定外参分别=旧5.67°/候选1.37°，自由拟合星垂dt：
+  - ext=旧5.67°：dt=(2.974,−0.034,−4.835)°（即旧星垂5.677°），星图天顶RMS0.815°（零dt2.875°）；21帧定位中位61.8km/均值79.4km；A/B分批单独拟合均收敛到同一个旧dt；
+  - ext=候选1.37°：dt=(0.250,−0.070,0.033)°（模长0.262°），星图天顶RMS0.913°（零dt1.040°）；21帧定位中位94.0km/均值102.3km（误差范围约73–180km）；A/B分批也均收敛到0.262°；
+- 结论：今晚星光有效数据稳定支持“旧外参+旧星垂”组合的定位误差更低（61.8 vs 94.0km中位）；候选1.37°自由重拟星垂后仍不能恢复低误差，且星垂拟合对ext有强依赖；外参本身星位路径不可独立识别（只观测乘积）；Moon外参路径仍支持1.37°（RMS0.22 vs旧1.64），矛盾未解；
+- 未写入任何新外参/星垂；当前设备保持旧5.67°/旧5.68°，继续等待有独立新纪元/多类型证据后再决定。
+
+## 193. 月球星历复核（2026-12-22）
+
+- 当前 `Moon.ephemerisAt` 已是完整 Meeus 第47章（60项经度/距离+60项黄纬，含A1/A2/A3、E因子、章动/真黄赤交角、ΔT）；`ephemerisAtLegacy` 仅作为精度对比保留；
+- `FieldAnalyzer` 月亮高度分支调用 `Moon.ephemerisAt(meta.utcMs)`；今晚 `NewBatch1222AuditTest` 的月亮残差（旧+0.48–+2.59°/候选1.37约±0.22°）用的都是完整星历，不是旧截断版；
+- 新增 `LunarEphemerisAuditTest` 对比今晚6帧时刻 full vs legacy：高度差约0.0172°、方向差0.0171°、距离差约6.4km；远小于旧外参1.6°RMS/2.6°最大残差；
+- 结论：月亮支持1.37°不是月球星历精度问题；旧外参月亮残差更可能来自外参系统误差 + 月亮过曝/光斑中心偏差（拟合半径33–38px vs期望7px）；完整星历结果支持保留1.37°这一独立外参证据，但不改变手机当前旧配置（星光路径仍矛盾）。
+
+## 194. 临时工作区擦除旧外参/星垂后完整重拟合（2026-12-22）
+
+- 临时区 `E:\dsh-toolchain\.tmp\starpos-refit-20261222`：复制23包（今晚A批14有效+B批7有效+12/21点阵+12/20太阳）；初始 config 外参=单位矩阵、星垂dt=0、旧指纹均无；生产/手机未动；
+- 只用点阵板重新拟外参：5/8帧PnP，RMS0.582–1.069px，法向残差0.077–0.352°；Wahba得 ext=1.31796° (rx−0.304°,ry−1.282°,rz+0.031°)，写入临时config；
+- 在新外参下用21有效星包自由拟星垂：dt=(0.0195,−0.4336,+0.4492)°，模长0.62465°，星图天顶RMS0.71366°（零dt0.80965°）；Hessian 1σ约25.2°/9.4°/9.1°（仍弱）；
+- 临时新配置验证：21有效星位置中位77.8km/均值80.6km；A批月亮6帧残差均值约−0.239°、RMS0.281°（B批024237月亮误检−7.93°，排除）；12/20太阳残差−0.269°；
+- 对比：旧配置星位中位61.8/均值79.4（月亮旧外参RMS1.64、太阳+2.909）；候选1.37+dt0.262星位中位94/均值102.3（月亮RMS0.22、太阳−0.119）；新全拟合平均与旧接近、中位较差、月亮太阳略逊1.37；
+- 结论：从零走完点阵→星垂流程能得到自洽配置（1.318°+0.625°），但没有优于旧/候选，不写回生产或手机；结果与临时配置保留于临时工作区 `results/REFIT_REPORT.md`。
+
+## 195. 临时外参套到更早数据验证（2026-12-22）
+
+- 用临时外参1.31796°+临时星垂0.62465°/旧星垂5.676°，跑更早数据：
+  - Nov20-22十会话44帧：旧配置中位95.4/均值84.2；临时外参+临时星垂中位108.1/均值86.3；临时外参+旧星垂中位112.1/均值105.3；
+  - 临时外参+临时星垂分会话中位：003438 73、034851 48、202453 119、000444 63、000620 51、000708 41、000809 117、000847 126、000924 119、001007 108 km；旧配置分会话：100/14/147/33/22/42/150/144/130/95；
+  - Dec07星光：旧配置51.0、临时外参+临时星垂89.1、临时外参+旧星垂51.4；之前1.37+旧星垂136km；
+  - Dec20太阳残差：临时外参−0.269°（旧+2.909°、候选1.37−0.119°）；
+- 结论：临时外参+临时星垂在Nov多会话总体与旧配置接近（均值86.3 vs84.2、中位108.1 vs95.4），没有崩且太阳明显改善；Dec07变差但仍好于1.37+旧星垂；临时配置可解释更多数据但未全面胜出。
+
+## 196. 星图 RA/Dec 网格与天顶误差可视化（2026-12-22）
+
+- `StarPointAnnotationExportTest` 增补导出 `grid_frames.csv`：各帧 R_tod、星图真天顶 upStar、模型天顶 upModel（旧外参+IMU+星垂）；
+- 新增 `render_grid_overlays.py`，在005013/005334/005357/005846原标注图上叠加：
+  - 赤经线30m间隔（青色）、赤纬线5°间隔（绿色），由 R_tod 逐点投影并做折射正向修正；
+  - 蓝十字=星图真天顶，橙十字=模型天顶，黄箭头=误差；右下角放大8倍矢量图（因为像面偏移只有几像素）；
+- 各帧 Δθ / 像面偏移 / 帧位置误差：005013 0.437°/(+4.7,+13.9)px/36.5km；005334 0.171°/(−3.7,−4.5)px/37.9km；005357 0.264°/(+6.8,+5.7)px/20.3km；005846 0.286°/(+8.8,+0.3)px/34.8km；
+- 005013真天顶在画面上方（画外），主图顶部用箭头指向，矢量图仍显示；其余3帧天顶在画内左上；结果保存 `docs/diagnostics/20261222-star-points/annotated-grid-*.jpg`、`annotated-grid-contact-sheet.jpg`、README与脚本；未改生产/手机。
+
+## 197. 每包星解姿态/旋转方向与误差关系（2026-12-22）
+
+- 新增 `TonightAttitudeErrorAuditTest`，对今晚21个有效星包逐帧用星解 R_tod 求光轴 alt/az、相机滚转 roll=atan2(upStar_y,upStar_x)、真天顶在相机系方向 upStar、模型天顶 upModel，并输出误差相机系方向/本地东北天方向；数据 `docs/diagnostics/20261222-star-points/attitude_errors.csv`；
+- 误差大小：theta(真天顶vs模型天顶夹角) 与位置误差相关系数0.969，theta*111/err平均1.045——位置误差几乎完全由天顶角偏差决定；
+- 误差方向：
+  - 本地切平面：东向均值−62.6±43.7km、北向+16.5±49.1km；方向平均约−82.8°（自北向东，基本偏西略偏北），圆周聚度0.778；
+  - 相机像面：误差方向平均约102°，圆周聚度仅0.433，并无固定相机轴/滚转轴；与天顶在相机系方向（平均−134°、聚度0.845）平均差−39°且分散；
+- 相关性：|err|与alt/az/roll线性相关仅0.179/−0.201/0.171；theta与alt/az/roll 0.113/−0.055/0.206；误差相机方向与roll相关仅0.118；本地误差方向与方位角az相关−0.585（中等）——误差方向随指向方位变化；
+- 按roll组平均误差：roll≈−87°组101.8km、−126°组55.9km、−167°组80.2km（组内方差大，非单调）；roll/alt单独不能解释；
+- 结论：误差不是在相机系固定的一个旋转方向，也不是单纯随滚转/仰角；它在本地切平面更聚（偏西），但方向随方位角明显变化，指向/姿态几何有实质影响。
+
+## 198. 按时间顺序的姿态旋转角 vs 相邻包误差变化（2026-12-22）
+
+- 21个有效星包按文件名时间排序（A批14+B批7，B批剔除024456），21个姿态 R_tod，计算相邻包 SO(3) 旋转角 `acos((tr(Rb Raᵀ)-1)/2)` 和光轴夹角；误差向量 e=(de,dn)，比较 Δerr、|Δe|；
+- 全20个相邻转换（含A→B跨批）：rotation 与 |Δe| Pearson 0.960、与 |Δerr| 0.665、与 |Δtheta| 0.725、与 err2 0.528、与 signed Δerr 仅0.063；同批19个：|Δe| 0.960、|Δerr| 0.847、|Δtheta| 0.842、signed Δerr 0.098；
+- 光轴夹角 vs |Δe| 0.928（同批0.919）；典型：005013→005158 旋转152.6°(光轴57.5°)，误差36.5→157.3km，|Δe|132.5km；005158→005334 153.0°(58.7°)，157.3→37.9km，|Δe|154.6km；005334→005357 30.6°(14.8°)，37.9→20.3km，|Δe|45.3km；024543→024949 156.3°(98.3°)，27.9→153.0km，|Δe|157.8km；
+- 结论：姿态变化越大，相邻误差向量差越大，误差并非姿态无关的固定本地偏西常量，而是随相机指向/姿态几何变化的系统偏差；旋转方向/符号与误差增减无相关（signed Δerr r≈0.06–0.10）；数据保存 `docs/diagnostics/20261222-star-points/sequential_rotation_errors.csv`。
+
+## 199. 向量星对夹角法加入 PlateSolver + 多包验证（2026-12-22）
+
+- 新增 `astro/StarPairGeometry.kt`：
+  - 对相机单位向量（内参反投影+折射改正）与星表单位向量计算所有 i<j 的 `θ=acos(c_i·c_j)`、`φ=acos(s_i·s_j)` 及残差；
+  - 任意两星可构造正交基候选姿态 `R_ij=E_sky E_camᵀ`（det+1）；
+  - 遍历所有两星候选，按支持星数（≤600″默认门限）选共识候选，内点再做 Wahba 精化；
+  - `audit()` 输出星对残差 RMS/max/最差星对、共识支持数、与正式 Wahba 姿态的 SO(3) 差；
+- `PlateSolver` 最终返回的 `PlateSolution` 增加 `starPairAudit` 字段（每次求解自动生成）；未改变主 R/Wahba 路径，因此是独立校验而非取代；
+- 合成单元测试通过：无噪6星 pair 残差<1″、共识恢复真 R、加180°坏星后仍5/6支持并显式报坏夹角；
+- 真实6包验证（005013/005334/005357/005846/005158/024237）：
+  - starPairAudit 支持度全部 n/n（8/8、6/6、11/11、6/6、7/7、6/6）；与 Wahba 姿态差 0.004–0.036°；
+  - 星对夹角残差 RMS 66.0/110.0/123.2/135.1/136.5/110.2″，最大124–274″；Wahba RMS 56.9/77.5/104.1/96.7/114.6/112.3″；
+  - 所有两星候选与 Wahba 姿态比较：close<0.1° 数15/28、9/15、32/55、5/15、8/21、7/15；close<0.5° 几乎全部（27/28、15/15、55/55、14/15、21/21、15/15），中位差0.078–0.16°，最佳候选0.008–0.036°；005846有1个坏候选差3.79°但被共识剔除；
+- 结论：用户直觉得到验证——两星向量候选里大多数落在全局解附近，少数离群可用共识/支持度过滤；向量法消除了像素距离随位置的尺度问题，但畸变仍经 K^-1 进入夹角，属于独立几何审计层，不直接改掉外参/星垂系统误差。
+- 快捷单测含新 `StarPairGeometryTest` 全套通过；构建安装 `0.9.114-M2`（versionCode166，sha256 A445BC916DAF1E26B30259F341C18E7AF05FA0A428745548BE21DDC4C2DC7368）；未推送。
+
+## 200. 星对矢量法天顶加入图像叠加层（2026-12-22）
+
+- `StarPointAnnotationExportTest` 增补导出星对矢量法共识姿态 `pairRtod` 与天顶 `upPair`（`grid_frames.csv`新增pairRtod/upPair/pairSupport/pairTotal/pairZenithDiffDeg）；
+- 4个已选包：pair支持均为 n/n（8/8、6/6、11/11、6/6）；星对矢量法天顶 vs Wahba天顶差：0.00706°、0.01014°、0.01119°、0.02048°；相对模型天顶误差0.437/0.171/0.264/0.286°小一个量级以上；
+- `render_grid_overlays.py`更新：新增紫色菱形/标签“星对天顶”，与原蓝十字(Wahba真天顶)、橙十字(模型天顶)、黄箭头同图；右下矢量图放大8倍绘制三套天顶，图例输出“星对法−Wahba”差与支持数；
+- 4张图已重渲染为 `annotated-grid-*.jpg`/`annotated-grid-contact-sheet.jpg`；直观显示Wahba与星对矢量法几乎重合，而模型天顶偏移明显——误差不是星图姿态/星对几何方法产生的。
+
+## 201. 星对矢量法解算/调用优化 + 更多已有数据验证（2026-12-22）
+
+- `StarPairGeometry.consensus` 优化：
+  - 预先算一次星对夹角残差；夹角残差 >2×tolerance 的坏星对直接跳过；
+  - 候选循环只用点乘阈值判支持数、acosine 残差平方评分；不在每个候选上跑 SVD/Wahba，只对最佳候选做1–2次加权 Wahba 精化；
+  - 支持 flux 权重透传（与 PlateSolver 原 Wahba 同权）；audit 增加星对残差中位数、共识源星对、加权精化；
+- `PlateSolver` 最终把原 `weights` 传给 `StarPairGeometry.audit`，每次求解只做一次审计，不增加星点检测或重复求解；
+- 6个今晚包重新验证：共识支持全部 n/n；加权共识姿态与 Wahba 差全部0.0000°、共识RMS=Wahba RMS；星对夹角残差 RMS66.0–136.5″、中位43.3–122.8″、最大124.0–274.2″；两星候选聚类结论不变；
+- 更早数据（Nov 034851/000444/003438 + Dec07 星包）共23个有星解帧：星对支持全部 n/n（23/23）、与 Wahba 差均0.0000°；星对夹角 RMS约77.9–131.8″、最大131.8–260.7″；Wahba RMS约73.2–123.9″；
+- 结论：优化后星对矢量法作为独立审计/稳健共识，干净数据上加权精化收敛到同一个 Wahba 解（预期）；它不能提高绝对天顶精度或解决外参/星垂系统误差，但可用于坏匹配/局部畸变/拖尾审计。
+- 快捷单测通过；构建安装 `0.9.115-M2`（versionCode167，sha256 988C5119BF0B1F3C0068DD5A4C585AA2F839C0DF32A669E8FA3C29C89E29A94A）；未推送。
+
+## 202. 名称统一为“星对矢量几何法”（0.9.116）
+
+- `PairwiseStarGeometry` → `StarPairGeometry`；`PairwiseAudit/Solution/Residual` → `StarPairAudit/Solution/Residual`；`pairAudit` → `starPairAudit`；方法 `pairResiduals` → `starPairResiduals`、`rotationFromPair` → `rotationFromStarPair`；测试/文档/渲染标签同步改为“星对矢量法/星对天顶”；
+- 重命名后单测通过，重新渲染4张叠加图；构建安装 `0.9.116-M2`（versionCode168，sha256 FDAB73F92A01611B760D7323407060BD89BBDDCDE31EEC68FF7143EC55C2EC5E）；未推送。
+
+## 203. 室内双铅垂线方案B：人工选线工具 + 实际包候选外参（0.9.117）
+
+- 新增 `field/PlumbCalibrationSolver.kt`：用户每帧粗点两根线端点（4点）；沿线垂直方向搜索亮/暗线脊（先拟合一次直线扣掉天花板照明渐变→找残差极值→总最小二乘→内点重拟合）；线方程 `a x+b y+c=0` 经 `Kᵀ` 得两平面法向，叉乘得相机系铅垂方向，与同帧原始IMU重力（无外参）做Wahba得候选外参；
+- 新增 `ui/PlumbCalibrationScreen.kt` 与 `android/PlumbCalibrationStore.kt`：App 采集→标定→⑦打开，扫描 `cal-*.zip` 中 `non_star_calibration=plumb` 包，逐帧选线、重选、前后帧切换、≥3有效帧解算；显示候选角度/三轴/帧残差/安全闸；只保存 `extrinsic-plumb-candidate.json`（内部+外部私有目录），**不覆盖 active extrinsic 或 star-vertical**；
+- 合成单测通过（已知真值1.8°旋转，恢复误差0.045°、RMS0.014°）；
+- 实际包 `cal-cam0-session-20261221-144209.zip` 人工粗点 f0/f1/f3/f5（f2第二线未过对比度/拟合，f4无有效IMU）：
+  - 有效4/6帧；候选 **修正 1.164°：rx=+0.009°, ry=−1.160°, rz=−0.097°**；外参残差 RMS **0.159°**、最大0.239°，通过安全闸；
+  - 单帧线拟合 RMS：f0 4.00/0.97px、f1 0.94/0.69px、f3 1.17/0.67px、f5 0.64/0.63px；线解天顶与IMU原始差0.89–1.01°；
+  - 与当前active旧外参5.669°相对差5.940°；方向与Dec07/dotgrid/12月证据指向的1.3°附近一致；候选JSON在 `docs/diagnostics/plumb-144209-candidate.json` 并推送为手机外部私有目录独立备注（未激活）；
+- 外参/星垂切换建议：星垂文件绑定外参指纹；若切换到垂线外参，旧星垂会被拒绝，必须用同纪元星包重拟配套星垂或保存 (ext,sv) 成对profile；当前仅保存候选，不自动切换；
+- 预览锁星细节：`StarCamera.PreviewProbe`新增过滤后候选星数；模式状态显示“候选N颗（锁定前6）·原始亮点M”；`startStarProbe`每次新会话清空probeTracks+lastGoodMarks，避免旧圆圈残留；仍锁定连续2轮命中且misses==0、暗背景/小面积/近圆过滤。
+- 版本：`0.9.117-M2`（versionCode169，sha256 6D40DEB94EE83436B33234C4C54EC9E2D5D056A62834D806A969FA10CE0D477D），已安装；未推送。
+
+## 204. 成对 profile / 冻结开关 / 新星垂拟合入口（0.9.118）
+
+- 新增 `android/CalibrationProfiles.kt`：
+  - profile 目录 `files/profiles/<id>/{extrinsic.json,star-vertical.json,name.txt,note.txt,frozen.txt}`；active 指针 `files/active.txt`；首次启动把当前 active 外参+星垂迁移为 default profile；
+  - `switchTo` 同时写 active `extrinsic.json` 和 `star-vertical.json`（星垂带目标外参指纹，不匹配拒绝）；
+  - `frozen` 禁止星垂写入/同步/拟合；active frozen 时外部导入外参也被拒绝；
+  - `fitStarVertical(context,id,packages,force)` 在指定 profile 的新外参下拟合并评估：基线为该 profile 当前星垂（新 profile=0），比较星图天顶 RMS + 位置中位/均值/逐包退化，安全闸通过或 force 后写回该 profile（不自动切换 active）；
+  - 旧星垂与新外参指纹不匹配时按零修正处理并标红提示，不会静默套用旧dt；
+- `StarVerticalTool` 增加 `fitWith(context,packages,ext,current)` 和 `evaluate(...,extOverride)`，供未激活 profile 使用；`write` 受 active frozen 阻止并同步 active profile；
+- 新增 `ui/ProfilesScreen.kt`+入口“采集→标定→⑧成对 Profile”：列表/active标识/冻结Switch/切换按钮/“新星垂拟合入口”对话框（勾星光包、force、显示安全闸与逐包结果）；
+- 垂线工具结果卡片新增“创建为成对 profile（星垂暂置0）”；不自动激活；
+- 验证：
+  - `CalibrationProfilesTest`：迁移、创建、未激活写星垂不改active、成对切换、冻结拒绝写入/同步、仍可切回旧profile——通过；
+  - `PlumbProfileStarVerticalValidateTest`（实数据）：固定垂线外参1.164°，今晚21有效星包重拟 dt=(+0.198,−0.078,+0.153)°、模长 **0.262°**；星图天顶RMS 0.761°→0.717°；位置中位 **87.1→75.6 km**、均值 **89.4→82.1 km**；候选星垂保存 `docs/diagnostics/plumb-144209-sv-candidate.json` 并推手机外部私有目录备注（未激活）；
+- 版本 `0.9.118-M2`（versionCode170，sha256 BC6719DB206193B728C62AC116CFA7128E55F7BC767AEA09A3F8420D2A80E64C），已安装；未推送；active 生产配置未改。
+- 补充：Profile 页新增“从已保存的垂线候选创建 profile（星垂暂置0）”快捷入口；版本 `0.9.119-M2`（versionCode171，sha256 98F05E3BCB631EB6A1BBFCB8900B1129769B180E856654BC957540EE98372812），已安装，未推送。
+
+## 205. 天顶误差修复 1–3：岁差方向、地心/大地、新参考系复评（0.9.120）
+
+- 按外部交接文档实查确认并修复 `Sky.kt Precession.matrix`：旧式实际是反岁差（J2000 (1,0,0) 在2026-12-22给 RA−0.3456/Dec−0.1502），改 `mul3(r3(zeta),r2(-theta),r3(z))` 后得 RA+0.3456/Dec+0.1502；新增 AstroTimeTest 回归；
+- 修 `Position.kt` 双重地心→大地转换：`latRad=decRad`；`Synthetic.kt` 天顶用 `latRad`；`GravityConsistencyTest`/`StarFrameBiasTest` 同步；去掉约+0.1696°(18.9km)北偏；
+- 新参考系下 12/22 21有效帧复评：
+  - 旧 ext5.669 + 自由 dt5.677：RMS2.770→0.622，位置中位69.1/均值68.6km；
+  - Dec07候选1.37+dt0.262：RMS0.508→0.370，中位23.4/均值33.8km；
+  - 垂线1.164 + 零dt：RMS0.117，位置中位9.1/均值11.3km；
+  - 垂线1.164 + 新拟合dt(-0.0354,−0.0304,+0.00488)°（0.047°）：RMS0.117→0.111，中位10.4/均值10.0km——位置中位略差，现有安全闸不会自动写入；
+  - 结论：修岁差+双重转换后星图与垂线/点阵/日月不再矛盾；旧5.677°是错误岁差下的补偿，新profile首选垂线1.164+零/极小星垂；
+- 验证：AstroTimeTest/SyntheticSolveTest/StarVerticalGateTest通过；快捷全套通过（3m12s）；TonightRefitTest/PlumbProfileStarVerticalValidateTest/NewBatch1222AuditTest/LunarEphemerisAuditTest重跑；
+- 报告 `docs/diagnostics/zenith-20261222-fix-1-3.md`；新星垂候选JSON覆盖为0.047°；active手机配置未改。
+
+## 206. P1/P2/P3 续跑（2026-12-22）
+
+- P1 `P1GravityWindowAuditTest`：21帧（垂线1.164+零dt）theta中位0.082°/均值0.101°；±0.75s半窗漂移中位0.005°/最大0.019°；半曝光最大转角中位约0.0226°；theta与drift/gyroMean/path/exposure相关仅0.203/−0.219/−0.219/−0.127；P1不是本批主因，暂不改gravityAt默认，数据 `docs/diagnostics/zenith-20261222/gravity_window_stats.csv`；
+- P2：确认固定E后C/dt同为3DOF不可由星位分离；新参考系下旧E5.669→RMS0.622/位置69.1km，Dec07 1.37→0.370/23.4km，垂线1.164→0.111/10.4km（零dt 9.1/11.3）；独立垂线/点阵/日月仍支持1.16–1.37°；新profile首选垂线1.164+零/极小星垂；未重做AccelMap联合fit；
+- P3 `P3CatalogEpochTest`：6包 J2000 vs 自行传播到曝光时刻，RMS变化±3″内、theta变化<0.003°，自行不是当前主因；行星点源绝对检验留后续；
+- 报告 `docs/diagnostics/zenith-20261222-p1-p3-report.md`；快捷单测通过（修复后3m12s）；当前手机安装0.9.120，未改active配置/未推送。
+
+## 207. 生产接入：曝光中点+陀螺补偿、恒星自行历元、启用垂线1.164+极小星垂（0.9.121）
+
+- 新增 `field/GravityWindow.kt`：曝光中点（SensorTimestamp + exposureNs/2）±0.75s 窗口；逐样本用陀螺梯形积分旋转向量补偿到中点后再平均/求静止/sigma；样本不足回退旧路径；`FieldAnalyzer.gravityAt` 默认先走该路径，bias/map顺序保持先扣bias再乘map；合成旋转测试 compErr0.0000° vs oldErr0.573°；
+- 自行历元接入生产：`FieldAnalyzer.analyze`、`StarVerticalTool.fitWith`、`ExtrinsicEstimator`、`FieldSessionController` 实时锁星改为按拍摄时刻/当前 `epochJd` 建 SkyIndex（J2000→epoch传播自行）；
+- 生产 gravity 下重新拟合（PlumbProfileStarVerticalValidateTest，20有效帧）：垂线1.164° + dt=(-0.0385,-0.0371,+0.00293)°（模长≈0.054°）；星图天顶 RMS0.118→0.109°；有位置统计18帧：零dt中位9.9/均值11.8km，配对dt中位9.7/均值9.4km（变好）；
+- 更新候选JSON `plumb-144209-sv-candidate.json`；手机 `0.9.121-M2`（versionCode173，sha256 39DE2DEBAD07CF774DAB91436A58A5682287A5B8FD9C74C810F24933D6CF38A2）已安装；
+- `CalibrationProfiles.importExternalPairIfPresent`：外部成对激活文件 `profile-activate-extrinsic.json` + `profile-activate-star-vertical.json` 启动时校验星垂指纹→创建新profile→成对切换→改名.applied；已把垂线1.164外参和0.054°星垂推送并启动App，两个文件均变为.applied，说明已成对切换为 active（旧默认profile保留）；
+- 验证：GravityWindowTest通过；快捷单测全套通过（4m46s）；未推送git。
+
+## 208. 首个 HTML 可视化 Review：时序图 + 理论值对比 + 证据包（2026-12-22）
+
+- 新增 `tools/make_zenith_review.py` 与 `docs/reviews/20261222-zenith-fix/`：
+  - `index.html` 自包含静态页（无外部依赖），自包含 SVG 时序图/节点/表格；
+  - 21 帧可切换：曝光窗口（开始/中点/终止）、IMU ±0.75s 中点窗口、自行传播 J2000→拍摄时刻；
+  - 每个过程列出开始/终止/输出；输出节点给出理论值对比：曝光中点存储差、陀螺实测转角 vs 理论平均ω×曝光/2、θ vs 理想0°、自行传播 RMS/θ vs J2000、定位误差 vs GNSS；
+  - 全帧数据 `data/timeline.csv`（21行）与 `data/gravity_window_stats.csv`，`manifest.json` 记录版本/APK SHA/profile；
+  - 图片 `images/overlay-contact-sheet.jpg` 等；README 说明口径/重生成方法；
+- 生成脚本读取原始包元数据/IMU 计算曝光/窗口/实测曝光转角，并用 P1/P3 诊断结果；只读原始数据，不改生产。
+
+## 209. Review 修正与 active 配置数值核对
+
+- 时序图修正：SVG 只绘制真实物理时间窗（曝光、±0.75s IMU、曝光中点、自行历元 J2000→拍摄时刻）；不再用虚构的全宽过程条；各过程改为顺序节点卡片，逐项列启动/终止/输出及理论值对比；
+- 数值差异核对：手机 applied 成对导入文件实际为 ext≈1.169°、`dt_deg=(-0.04358,-0.03564,+0.00708)`、模长 **0.0567°**；App preflight 用 `%.2f` 显示为 **0.06°**。此前 review/汇报里的1.164°/0.054°来自生产 gravity 改动前的旧候选，后续测试重新生成了候选（1.169°/0.0567°）；
+- Review 生成脚本改为**动态读取** `docs/diagnostics/plumb-144209-candidate.json` 与 `plumb-144209-sv-candidate.json` 的当前值，manifest/HTML 现显示1.169°/0.057°；当前生产 gravity 下验证：20有效拟合帧、18位置统计帧；零dt中位9.4/均值11.9km，配对dt中位9.7/均值9.4km，星图RMS0.118→0.109°。
+
+## 210. 行星历表调研与 DE440s 原始 kernel 拉回（2026-12-22）
+
+- JPL DE系列为不定期快照式发布（非每日/每月在线更新；新观测/模型修订后发布新DE版本）；DE440/DE441 2021发布较新；DE442为更新的修订版（同1550–2650主区间），DE440s/DE442s约32MB覆盖1849-12-26→2150-01-22，DE440/442完整约114–120MB覆盖1550→2650，DE441约3.4GB覆盖−13200→+17191（月球/内行星较长但精度取舍不同）；当前应用选DE440s 300年有效、32MB最适合。
+- 已通过 npm 镜像 `@node-jhora/ephe@440.3.0` tarball 获取并仅提取未经修改的 NASA `de440s.bsp`：32,726,016 bytes，SHA256 `c1c7feeab882263fc493a9d5a5b2ddd71b54826cdf65d8d17a76126b260a49f2`，MD5 `3917ee56769db332790c751e2168843d`（与NAIF发布校验一致）；存到 `ephemeris/de440s/de440s.bsp`，附 `README.md` 记录来源/校验/使用注意；未复制npm包装代码，未接入Planets.kt，未改生产/APK。
+- 许可证：NASA/JPL DE数据文件为US Gov public domain（可离线复制再分发，保留引用）；npm包装包 `@node-jhora/ephe` 自身 LICENSE 是source-available/商业限制，不适用于仅提取的NASA原始数据；已避免复制其代码。
+
+## 211. DE440s 核验：现有星历可补充点（2026-12-23）
+
+- 用 jplephem 读取本地 DE440s；导出当前 Kotlin Moon/Sun/Planets 对 2000/2026/2050/2100 时刻位置，比较（脚本 `tools/verify_de440s.py`，报告 `docs/diagnostics/zenith-20261222/ephemeris-de440s-audit.md`，`ephemeris_kotlin.csv`）：
+  - DE440 ICRF直接对比时 Sun/Moon 中位约1351–1361″（0.375°），这是当前 Sun/Moon 输出为当日/TOD框架所致；对DE440加正向岁差后 Sun中位10.3″/最大19.7″、Moon中位11.6″/最大50.6″——现有太阳/月亮星历已足够精确，且是TOD框架； 
+  - Planets.kt（根数模型，输出更接近ICRF/J2000）：水星ICRF中位918.9″/最大3528″，金星1627″/3372″，火星522″/2396″，木星106″/576″，土星322″/1535″（中位约0.03–0.45°）；对绝对指向核验不够，需换DE440；
+  - 现框架不统一（Sun/Moon TOD vs Planets ICRF），接入DE440前统一 ICRS→TOD；
+- 接入需补：TDB/TT、行星光行时、GNSS站心视差、周年光行差、章动、行星视圆面/角半径、输出frame/timeScale/quality；DE440s 32.7MB留作离线核验资源，暂不打包APK；未改生产 Planets/Moon、未写手机。
+
+## 212. Dec2 三体同框（月+火+木）DE440s 复核
+
+- 从手机拉回 `moon-cam0-session-20261202-044929.zip`（app0.9.91，3×2ms+3×1s）；长帧 f3 检测火星(977.5,473.1)、木星(1114.2,413.0)，短帧 f0 月亮饱和核心(738.5,824.9)；
+- 实测角距 vs DE440s站心TOD：月–火16.299 vs16.158 (+0.141°)、月–木21.293 vs21.142 (+0.151°)、火–木5.638 vs5.644 (−0.0057°≈20″)；
+- 旧代码框架（Moon TOD + Planets J2000直接混用）月–火16.569(+0.411°)、月–木21.520(+0.378°)，且火–木5.605(-0.033°）；把旧Planets统一岁差后月–火16.208(+0.091°)、月–木21.148(+0.145°)；
+- 解释：旧三体大误差中约0.4°来自Moon(TOD)与Planets(ICRF/J2000)框架混用+旧根数误差；DE440s后火–木仅差20″、月–行剩0.14°与0.15°同号且相近，主要来自2ms月亮仍饱和的质心亮侧偏差；行星长帧也饱和但间距仍可验到20″。要得到可解释的三体定位还需修月亮饱和中心/行星PSF；并非再换历表能消。
+- 报告 `docs/diagnostics/zenith-20261222/three-body-dec2-de440s-audit.md`；包副本存 `field-inbox/moon-cam0-session-20261202-044929.zip`；未改生产配置/APK/git。
+
+## 213. README 补全历史/词汇表/函数索引/DE440s整合方案（2026-12-23）
+
+- README 顶部更新到0.9.121-M2/versionCode173；修正旧的0.9.109/私有仓库文案与旧星垂说法；补充垂线选线、成对Profile、星对矢量、DE440s、HTML Review、P1/P0/岁差修复等现状；
+- 新增 `docs/function-index.md`：自动提取全量854个Kotlin fun/class/object/interface声明（按模块/文件/行号/声明）；脚本 `tools/build_function_index.py`；
+- README 新增 §12 版本与编辑历史（补全0.9.102–0.9.121，含0.9.110–0.9.121逐版本）、§13 核心函数详表、§14 专业术语/缩写词汇表（GNSS/NTP/UTC/TT/TDB/ICRS/TOD/岁差章动/光行时/视差/外参/内参/StarVertical/Profile/冻结/Wahba/星对矢量/AccelMap/DE440s等）、§15 DE440s整合设计（离线核验优先、不默认打包APK、SPK Type2模块/API、TDB/TT/光行时/站心视差/光行差/章动、provider回退、验证步骤/体积/许可证边界）；
+- README已在§8/§9/§5/§7同步新报告、DE440s公共领域许可与设计状态；未改生产代码/配置/APK，未提交推送。
+
+## 214. DE440s落盘/混合星表/UX调整（0.9.122）
+
+- 手机外部私有目录已推送完整 `de440s.bsp`（32,726,016 B）；新增 `EphemerisAvailability` 检查本地kernel并在首页状态聚合显示当前星历偏好+本地DE440s存在/缺失，可点击切换 legacy/de440s 偏好（**注意：行星/日月计算provider切换到DE440s尚未实现，当前偏好仅保存，计算仍走旧星历**）；
+- assets 改为 `stars.bin`（J2000原始）+`stars-hybrid.bin`（J2000按自行传播到J2026.5，默认优先），移除`stars-j2016.bin`；CatalogHolder/Settings选项同步；
+- 星垂工具可选最近20/50/100/200包；垂线选线搜索窗扩到线长15%（20–120px）模糊匹配最近线脊；点阵板入口隐藏（if(false)）；垂线拆为⑤采集/⑦评估；星空外参仍为采集后自动评估（未彻底拆成两个入口）；
+- README许可/数据说明更新，版本0.9.122-M2 versionCode174 SHA256 3B0D7D2DDB8A282E646964F1DA3CA62C4066C9FA7B34A0F58CA2D9AE31597182 已安装；未推送。
+
+## 215. 统一星历接口收尾：Sun/Moon/Planets provider + WGS84 + TDB（0.9.130）
+
+- `EphemerisProvider` 上层切换完成：`Analyzer`/`JointSolver`/`SessionJointAnalyzer` 的 Sun/Moon/Planet 调用均改走 provider（Planet→planetGeocentricTod；Sun→sunGeocentricTod；Moon→moonGeocentricTod）；
+- `JplEphemeris`：
+  - 修正月球地心向量 `Moon = vec(3,301) − vec(3,399)`（此前缺地球相对EMB偏移）；
+  - `sunGeocentricTod`、`moonGeocentricTod` 增加；
+  - `apparentTopocentric` 使用精确 WGS84 椭球观测者向量（替代6371km球近似）、TDB−TT周期项、光行时迭代、周年光行差、ICRS→TOD岁差章动；
+  - 保留 `ObserverIcrToTod` 辅助与 `tdbSec`；
+- Dec2三体复核用正确月球向量重算：月–火16.299 vs16.152（+0.147°）、月–木21.293 vs21.136（+0.158°）、火–木5.638 vs5.644（−20″），结论不变（月亮饱和质心为主）；
+- 星空外参恢复采集后自动评估（0.9.127）并保留②b手动评估列表；结果页默认当前配置、可切换历史快照（0.9.125）；误差图自适应小网格；
+- 版本 `0.9.130-M2` versionCode182 sha256 7877792F5BFD35040DB8F6678A232EB99C19401938F55C9326EE12E21B0CA4B8 已安装；未推送；
+- 未完成（后续）：完整跨会话混合星表J2000/HYBRID/J2016评估报告；统一框架下行星点源正式审计；README稍后更新。
+
+## 216. 中间版本补记（0.9.123–0.9.129）与混合星表对照（0.9.130）
+
+- 0.9.123：`EphemerisProvider`/`JplEphemeris` 完成最小 SPK Type2 读取并与 DE440s Python 参考值核对（火/木/土/金 RA/Dec <0.01°、距离<2000km）；`Planets.geocentric` 在用户选择 DE440s 时切 DE；恢复 `stars-j2016.bin`；Settings 三选 J2000/HYBRID/J2016；星垂范围20/50/100/200；垂线搜索窗20–120px；点阵入口隐藏；
+- 0.9.124：结果页默认使用当前 active profile（不再被旧包 calibration 快照覆盖），修复 005013 等新包误差偏大；005811 显示 T1约2.7km；
+- 0.9.125：结果页加“使用包内历史 calibration 快照”开关（默认关）；误差图自适应网格（小误差不再被大网格/形式椭圆撑满）；
+- 0.9.126：星空外参曾拆采集/②b手动评估列表（只显示ext-/EXTRINSIC包）；`EphemerisProvider`初版、`geocentricTod`/`apparentTopocentric`；
+- 0.9.127：按用户要求恢复采集后自动评估（estimateExtrinsic=true），保留②b手动评估列表；`JointSolver`行星种子切provider；
+- 0.9.128：`Analyzer`/`SessionJointAnalyzer`行星分支切 `planetGeocentricTod`；`apparentTopocentric`加周年光行差；
+- 0.9.129：修正DE440s月球地心=`3→301 − 3→399`；新增 `sunGeocentricTod`/`moonGeocentricTod`；上层太阳/月亮切provider；
+- 0.9.130：`apparentTopocentric`使用精确WGS84椭球观测者向量（替代6371km球）与TDB−TT周期项；
+- 混合星表对照 `MixedCatalogEvalTest`：005013/005334/005357/005811 四包（31匹配星）在 J2000、HYBRID、J2016 下误差/RMS几乎相同：中位 8.05684/8.05721/8.05737 km；均值 6.20821/6.20836/6.20841 km；rms均值 83.1277/83.1312/83.1295″；DE440s on/off 对星图分支无差异（星图不依赖 Planets，预期）；结论：三套星表数值等价到毫角秒级，HYBRID默认可保留，J2000/J2016作为对照/兼容；完整跨月评估仍待补全。
+
+## 217. 0.9.131：DE440s 内置 APK 自动启用、统一站心 TOD 与后续审计/评估（2026-12-23）
+
+### 217.1 交付形态与代码变更
+
+- **用户决策**：不再外置 DE440s、不再提供 legacy/de440s 开关；直接随 APK 内置完整原始 kernel。`ephemeris/de440s/de440s.bsp` 原字节复制为 `app/src/main/assets/de440s.bsp`（32,726,016 B，SHA-256 `c1c7feeab882263fc493a9d5a5b2ddd71b54826cdf65d8d17a76126b260a49f2`），并附 `assets/de440s-NOTICE.md`（来源/许可/引用）；`app/build.gradle.kts` 加 `androidResources.noCompress += "bsp"`。已验证 final release APK 内 `assets/de440s.bsp` 为 **Store（compress method 0）**、32,726,016 B、SHA-256 与源一致；debug APK 同样为 Store。不裁剪（裁剪太阳/月亮+五星后仍约 28.1 MiB，只省约 3 MB 且失去原文件 SHA 校验，不采用）。
+- `android/EphemerisAvailability.kt` 重写：删除 `PREF/LEGACY/DE440S/selected/setSelected/label` 等偏好/开关；`MainActivity.onCreate` 改调 `ensureInstalled`。流程：① 复用外部私有目录或 `filesDir` 中通过 `KernelInstaller.isValid`（长度+SHA-256）的文件；② 否则从 assets 流式复制到 `filesDir/de440s.bsp.tmp`，边写边算 SHA-256，长度/哈希匹配后原子替换，再 `JplEphemeris.install`；③ 全部失败卸载 reader 并写 `lastError`，由 provider 回退旧模型。状态写入 `DiagLog`（tag `dsh-diag`/`Ephemeris`）；`statusText` 只显示“DE440s 自动启用 …”或“旧星历回退 … 原因”。`HomeScreen` 删除切换点击，仅显示状态与说明“已随 APK 内置并自动启用；恒星表选择不影响星历”。
+- `astro/ephemeris/KernelInstaller.kt`（新）：纯 JVM 流式复制 + SHA-256 校验 + `.tmp` 原子落盘；坏哈希/短流/超长流抛 `IOException` 并清理临时文件、保留旧目标。`astro/EphemerisProvider.kt` 统一门面新增 `sunApparentTopocentric`/`moonApparentTopocentric`/`isDe440sActive`；保留 DE 缺失时地心/站心回退语义并在 KDoc 标明质量降级。
+- **统一调用**：`FieldSessionController` 预览（月亮/太阳/行星候选、罗盘辅助、月亮提示、水镜反射预测）全部改 `EphemerisProvider.*GeocentricTod`；`JointSolver.modelAltRad` 行星改 `planetGeocentricTod`；`Moon.solve` 改 `moonGeocentricTod`。生产主代码已无绕过 provider 的太阳系查询（仅 provider fallback 内部/旧 `Planets.earthHelio` 自洽模型保留直接旧调用）。
+- **修复 `apparentTopocentric` 单位错误（本轮审计发现）**：`observerIcrToTod` 此前用 `6378137.0`（米）而 SPK 段单位是 km，观测者视差被放大约 1000 倍；修复为 `6378.137` km。修复前水星站心/地心角差 1.955°、距离差约 76 万 km；修复后水星 0.0031°（约 11″）、金星 0.0082°、火星 0.0027°、木星 0.0023°、土星 0.0020°（光行时+视差+周年光行差/几何差，合理量级）。`EphemerisProviderTest` 锁定。
+- **`JplEphemeris` 扩展/校准**：所有函数用 `tdbSec`（TT+DDB 周期项）；新增 `sunApparentTopocentric`、`moonApparentTopocentric`（目标在减速时刻相对观测时刻地球/站心，4 次光行时迭代、WGS84 椭球、一阶周年光行差、正向岁差章动）；重构 `apparentTopocentric` 相同物理口径（目标 SSB 目标在 retarded、地球固定在观测时刻）；太阳/月亮/行星站心方法统一。预览中太阳视半径改用 `696340 km / distanceKm`（原来误用月球半径 `angularRadiusRad`）。
+- **测试隔离（踩坑）**：全量默认单测运行时，旧 `PlumbActualPackageTest` 与 `PlumbProfileStarVerticalValidateTest` 会写 `docs/diagnostics/plumb-144209-{sv-}candidate.json`，把与手机 active 对应的候选从 **1.169°/0.0567°** 改成 **0.969°/0.262°**，会导致后续混合评估用错外参/星垂！已从手机 applied 文件恢复候选（外参角度 1.168870°≈1.169°，星垂模长 0.056743°；fingerprint/数值与之前一致），并把这两个测试的回归产物改写到 `app/build/diagnostics-test/`，不再覆盖 docs 源真值。复跑两测试确认 docs 候选 SHA-256 未变。
+
+### 217.2 测试
+
+- 新增/相关：`KernelInstallerTest`（3：assets 大小+SHA、原子安装；坏 SHA 拒绝且不破坏旧目标；短/超长流拒绝）；`EphemerisProviderTest`（3：DE 安装后 provider 与 Jpl 一致、卸载回退旧模型且 DE/旧可区分；行星站心/地心差合理；月亮/太阳站心视差方向与量级、月亮拟合高度 vs 旧球视差模型）；`JplEphemerisTest`（SPK 对参考值）；`PlanetPointSourceAuditTest`（1，见 217.3）；`MixedCatalogEvalAllTest`（1，重测试，见 217.4）。
+- 默认快测全套：首次 `:app:testDebugUnitTest` **80 suites / 157 tests，0 failed/error/skipped**（4m15s）；之后把两个回归测试的输出从 docs 改到 app/build、调整审计 CSV 表头并让混合测试排除内部叠加帧，最终再跑 `:app:testDebugUnitTest` **80 suites / 157 tests，0 failed/error/skipped**（3m46s，日志 `build/full-tests-131-final.log`，包含 `KernelInstallerTest` 3、`EphemerisProviderTest` 3、`PlanetPointSourceAuditTest` 1、`MixedCatalogEvalTest` 1），并确认 docs 两个候选 SHA-256 未被测试改写（06C1DF80…187450 / 60686EDA…994B26）。`MixedCatalogEvalAllTest` 因约 7 分钟已加入默认 `exclude` 列表，单独 `--tests`/`-PfullAnalysis=true` 运行（本评估单独运行 7m15s 通过；其 XML 随后被最终快测覆盖，CSV/报告已留存）。
+
+### 217.3 行星点源正式审计（Dec2）
+
+- 新 `PlanetPointSourceAuditTest` + `docs/diagnostics/planet-point-source-audit-dec2.md` + `planet-point-source-dec2.csv`。数据 `field-inbox/moon-cam0-session-20261202-044929.zip`（app 0.9.91，3×2ms+3×1s，2048×1536）；GNSS 30.81912346°,120.71302890°,alt48.2m；f0 t=1796158173008，f3 t=1796158177227（差 4.219s）。检测：f0 月亮饱和质心 (738.472,824.917) peak0.999/area174/aspect1.98；f0 木星未饱和 (1114.230,413.034) peak0.082/area7；f3 火星 (977.572,473.040) peak0.999/area18；f3 木星 (1114.271,413.008) peak0.999/area53。`Moon.fitDisk` f0：(740.619,822.976)，r=6.691px vs 几何预期 6.701px（DE 月距 380827.5km，fx≈1468.91px），inlier1.000/亮部0.526。
+- **生产 DE440s 统一站心 TOD 预测**（Moon t0，Mars/Jupiter t3；Jupiter 另取 t0）：月–火 16.163381°，月–木（t0）21.147895°，火–木 5.643244°。
+- 结果：用短帧月缘圆拟合 + f0 未饱和木星 / f3 火星：实测月–火 16.196213°，残差 **+0.032832°（+118.2″）**；月–木 21.183862°，残差 **+0.035967°（+129.5″）**；长帧火–木 5.635389°，残差 **−0.007856°（−28.3″）**。若仍用 f0 饱和整块质心：月–火 16.302529°（+0.139147°=+500.9″）、月–木 21.292811°（+0.144916°=+521.7″），证明旧“月–行 0.14–0.15° 剩余”主要是月亮过曝质心偏差而非历表；换用圆拟合后残差降至约 2′（0.85px 量级，1px≈140.4″）。
+- 对照：DE 仅地心 TOD（无站心/光行时/光行差）月–火预测 15.612793°、月–木 20.623115°，残差 +0.583°/+0.561°（月亮站心视差主导）；旧模型混合框架（当前代码 Jpl 卸载：`Moon.ephemerisAt`+`Planets.geocentric` J2000）预测 16.025090°/21.002678°/5.605347°，残差 +0.171°/+0.181°/+0.030°；旧模型行星仅加岁差预测 15.664647°/20.631588°/5.605347°，残差 +0.532°/+0.552°/+0.030°。旧混合框架看似较近是“漏月亮站心视差（−0.56°级）”与“TOD/J2000 混用（+0.36°级）”的误差抵消，不是正确；旧离线报告“旧混合 0.4°”未能按当前旧模型复现，以本轮可复现数据为准。
+- 已更新 `three-body-dec2-de440s-audit.md`（明确旧值被取代、修正月球向量=3→301−3→399、同步新数值）和 `ephemeris-de440s-audit.md`（历史基线说明）。限制：1 包/1 夜；月亮 2ms 仍饱和，需要月面圆拟合；剩余约 2′ 不能仅凭本包区分月缘拟合/内参/时间；火–木两行星长帧均饱和，残差含质心偏差；结论是角距/指向层面，不是新地面定位精度声明。
+
+### 217.4 混合星表扩大样本评估
+
+- `MixedCatalogEvalAllTest`（约 7m15s）+ `docs/diagnostics/mixed-catalog-eval-20261222.md` + `mixed-catalog-eval-20261222.csv`（222 行 = 74 真实帧 ×3 星表；**内部叠加帧 index=−1 已排除**；新星包每包实际只含 1 帧：A 批 24 包/24 帧、B 批 45 包/45 帧；Dec07 旧包 5 真实帧+1 叠加帧）。修正测试注释并加入 `exclude`；测试重跑时不会再写叠加帧。CSV 已按此过滤（原运行 225 行含 3 个叠加帧；已剔除并复算）。
+- 口径：生产 `FieldAnalyzer.analyze`，当前 active 候选（先恢复为 1.169°/0.0567°），DE440s 已安装；三套星表 `stars.bin` J2000、`stars-hybrid.bin` J2026.5（2461224.625）、`stars-j2016.bin` J2016（2457389.0），按同一帧 epoch 继续自行传播。真实帧全样本：J2000/HYBRID/J2016 均 74 样本、23 有解（31.1%）、匹配合计 233；误差中位 **5.923554/5.923611/5.923489 km**；均值 **8.586497/8.586608/8.586500 km**；RMS 均值 **93.776810/93.778413/93.778203″**；RMS 中位 93.047312/93.054432/93.049059″。三表每帧有解/失败与 matched **完全一致**。
+- 首帧口径（70 包各首帧，19 有解，匹配 209）：误差中位 **8.056839/8.057205/8.057365 km**；均值 **9.171097/9.171198/9.171122 km**；RMS 均值 94.949018/94.950046/94.949850″。旧四包 `MixedCatalogEvalTest` 中位同为 8.056839 km（4 包偶数取上中位、均值 6.208 km 为小样本；本评估 19 有解均值 9.171 km）。
+- 分批次（J2000）：A 24 帧/12 有解/匹配 108，误差中位 6.338086 km、均值 9.080257、RMS 均值 99.894822″；B 45 帧/6 有解（13.3%）/匹配95，中位 10.206114、均值 9.992206、RMS 均值 85.713812″；Dec07 5 帧/5 有解/匹配30，中位 5.805103、均值 5.714620、RMS 均值 88.769181″。B 批有解率低是总体 31.1% 的主要来源，与星表无关。
+- 配对（仅两侧有解 23 帧）：HYBRID−J2000 Δ误差均值 +0.000111 km（+0.11 m）、最大 0.000736 km（0.74 m）、ΔRMS 均值 +0.001603″、最大 0.007364″；J2016−J2000 Δ误差均值 +0.000004 km、最大 0.000770 km、ΔRMS 均值 +0.001393″、最大 0.012036″；J2016−HYBRID Δ误差均值 −0.000108 km、最大 0.001203 km、ΔRMS 均值 −0.000210″、最大 0.019400″；Δmatched 恒 0。结论：三表在当前星包上等价到亚米/百分之一角秒量级（配对最大误差差1.2m、RMS差0.02″），HYBRID 默认无额外误差；J2000/J2016 保留对照。限制：两批新数据同为 2026-12-22 同一夜（相隔~1.6–2h）；仅 Dec07 一包（5帧）跨夜，非完整跨月；NE/E 覆盖缺口仍在；星图分支不依赖 DE440s（旧四包 on/off 逐位相同，新评估默认安装不影响星图）。
+- 失败原因（全 74 帧，三表相同）：`PLATE_SOLVE_FAILED` 25、`TOO_FEW_MATCHED_STARS` 16、`TRAILING_DETECTED` 8、`NOT_STATIC` 2；共 51 无解。后续应优先改善 B 批星图求解（曝光/拖尾/检测），不是换星表历元。
+
+### 217.5 文档、Review 与构建安装
+
+- README 更新到 0.9.131-M2(183)：顶部功能/星历/星表/构建资产/结构/已知限制/许可/§12 版本表（0.9.122–0.9.131）/§13 函数表（新增 KernelInstaller、EphemerisAvailability、provider/Jpl 站心行）/术语/§15 改写为“已内置自动启用现状”，并更新 APK 体积/哈希；`docs/function-index.md` 重生成 **902** 符号（原854）；`ephemeris/de440s/README.md` 与 assets NOTICE 同步。`docs/reviews/20261222-zenith-fix/index.html`、`manifest.json` 重生成：版本/APK SHA 从 gradle 与 release 产物动态读，candidates 仍从实际 JSON 动态读（恢复后 1.169/0.057）；新增 §6 DE440s 内置/统一站心/行星审计表/混合星表评估汇总；Review README 同步。
+- **最终 release 包**：`app/build/outputs/apk/release/starpos-0.9.131-M2-release.apk`，**59,269,323 B**，SHA-256 `8217C2E9B9C8AC2CACAF5CAD3532D13E7C3E30D7B806BD19D10DA99E826BEFD2`，aapt2：versionCode 183 / versionName 0.9.131-M2；apksigner V2：`CN=Star Position, OU=Release, O=GoldenPants2011, L=Shanghai, ST=Shanghai, C=CN`，证书 SHA-256 指纹 `25f9130186c8ace5f790c8e161cbdc34a681e0b7cdace62d347c31344e5f012a`（与手机已装 0.9.130 匹配，可 `adb install -r` 覆盖，保留数据）。首次误用缺省 debug 签名（`CN=Android Debug`，A9D8…）安装时被系统 `INSTALL_FAILED_UPDATE_INCOMPATIBLE` 拒绝；用户提示 `.private/starpos-release/` 后，从 `starpos-release.jks` 用环境变量重新签名成功，未卸载/清数据。构建日志 `build/assemble-release-131-signed.log`。APK 大小相比 0.9.130 release 26,540,939 B 增加约 32.8 MB。
+- **真机验证（0.9.131-M2 已安装，versionCode 183）**：安装前将外部 `/sdcard/Android/data/com.dsh.starpos/files/de440s.bsp` 改名为 `.bak`（保留备份），adb 安装成功后清 logcat/启动：
+  - 首次启动：`dsh-diag: Ephemeris: DE440s ready source=APK 内置资源（已复制并校验 SHA-256） file=/data/user/0/com.dsh.starpos/files/de440s.bsp bytes=32726016`（证明真正从 APK assets 复制、校验、安装到应用目录）；
+  - 第二次冷启动（强制停止后再开）：`source=应用目录已有 kernel（SHA-256 校验通过） file=/data/user/0/com.dsh.starpos/files/de440s.bsp bytes=32726016`（证明复用，无需重新复制）；随后删除外部 `.bak`；外部目录已无 de440s.bsp，仅应用内部副本生效；
+  - UI：首页版本 `v0.9.131-M2`；展开“状态聚合”可见 `星历 DE440s 自动启用 · 应用目录已有 kernel（SHA-256 校验通过） · 32.7 MB` 和“DE440s 已随 APK 内置并自动启用；恒星表选择不影响星历。”，无点击切换；App 进程存活（pid 正常），截图 `build/home-131.png`/`build/home-131-status.png`；未动 active profiles（1.169°/0.0567°，手机 applied 文件保留）。
+- **未推送 git、未 commit**。旧产物 debug/release 构建目录可保留，正式以最终签名 release 为准。
+
+### 217.6 仍未完成/下一步
+
+- 新夜天数据：月亮不过曝短帧（更低 ISO/更短曝光，两档）+ 行星至少一档未饱和短曝，才能把 Dec2 剩余约 2′ 继续分解并做绝对姿态/定位审计；
+- B 批 45 包有解率仅 13.3%（总体 23/74=31.1%）：优先查曝光/拖尾/检测参数、多帧叠加/匹配策略；
+- 仅 1 个跨夜包（Dec07），缺真正跨月/跨季与 NE/E 天区覆盖；AccelMap 联合拟合、长曝光/手持 P1 真机验证仍待做；
+- DE440s 站心模型仍未含大气折射（角距审计不经高度）、高阶光行差/引力偏折；对当前 30″–130″ 残差量级可忽略，做 1″ 级审计前需补。
+
+## 218. 0.9.132：IMU 任意姿态零偏拟合（实验/UI 主流程）与旧零偏记录（2026-12-23）
+
+- **用户要求**：把六面法改成“任意姿态拟合”试试，先记录手机现有零偏值，一会试采对比。旧零偏记录在 `docs/diagnostics/imu-bias-before-arbitrary-fit.md`：
+  - 0.9.131/0.9.132 真机标定弹窗读数：**25.3, −19.6, 1.2 mg（保存于 11-22 00:27）**；
+  - 由 `field-inbox/cal-cam0-session-20261221-140058.zip` 等包的 `accel_bias_mg`/`calibration.accel_bias_mg` 查到同一手机高精度历史值：**bx=25.33192704 mg、by=−19.57836125 mg、bz=1.160718449 mg**（SI: 0.2484213423, −0.1919981364, 0.0113827596 m/s²；模长 32.036948 mg；等效倾斜 1.834954°）。未修改手机已存零偏。
+- **算法** `field/ArbitraryPoseBiasCalibration.kt`（新）：模型 `a_i = b + g·u_i, |u_i|=1`（i 为静止姿态均值；a 设备系 m/s²）；未知量 b(3)+g(1)，最小化径向残差 `Σ(||a_i − b|| − g)^2`，不需要知道姿态角度/不需要轴正对重力。实现：代数球面拟合给初值 → Levenberg–Marquardt 4 参数迭代（部分主元 4×4 solve、步长/梯度/小残差收敛判断）；至少 6 个姿态（建议 8–12）；输出 bias、g、rms、maxResidual、逐姿态残差、converged、warnings。检查：姿态不足/非有限/数值奇异返回 null；方向覆盖用 `u_i` 散布矩阵特征值（commons-math3 EigenDecomposition），最小<0.03 或次小<0.08 警告“覆盖不足”；径向残差 RMS>0.08 m/s² 警告可能抖动/温漂或刻度轴间非单位；g 偏离标称±0.5 警告；抖动>0.08 m/s² 警告；最大残差>max(0.12,3×RMS) 提示重采该姿态。模型边界：只拟合零偏+重力模长，假设 3×3 刻度/轴间≈单位阵；刻度/轴间仍归 AccelMap/星空自标定。
+- **单元测试** `ArbitraryPoseBiasCalibrationTest`（5 个，通过）：12 个任意倾斜方向（非六面对称）精确恢复合成 bias（误差<1e-5 m/s²）与 g（<1e-5 m/s²）、rms~1e-15、tilt 一致；与上面旧零偏同量级的 bias + 0.002 m/s² 确定性噪声恢复（各轴误差<1 mg，rms 约 0.0013 m/s²，tilt 约 1.839°）；<6 姿态返回 null；近似共面姿态给出覆盖不足警告；大 pose std 给出抖动警告。默认快测全套最终 **81 suites / 162 tests，0 failed/error/skipped**（3m47s，日志 `build/full-tests-132.log`；含旧 `AccelBiasCalibrationTest` 2 个仍通过）；docs 两个候选 JSON SHA-256 仍为 06C1DF80… / 60686EDA… 未被测试改写。
+- **UI** `ui/BiasCalibrationDialog.kt`（新）+ `FieldScreen` 接入：
+  - 弹窗标题“加速度计零偏标定（任意姿态拟合）”；文案说明任意稳定姿态、6s 放置倒计时+12s 静止采集、至少6个/建议8–12个/最多12个不同朝向；可斜靠/侧放/垫书/夹具，不必六面或水平；
+  - 每姿态点“采集（静置 12 s）”，期间自动开始/结束；抖动>0.08 m/s² 的姿态不记录并提示重采；每记录一个显示均值、|a|、σ、方向单位向量；采满6个自动求解并随加采更新；
+  - 结果展示：零偏 mg、模长、等效倾斜、g、径向残差 RMS/最大、逐姿态残差、warnings；与**当前已存零偏**并列显示 `Δ=(...+ mg)` 和等效倾斜 old→new；保存必须手动点“保存并生效”（写 `AccelBiasStore.save(... note="任意姿态拟合（n个姿态）")`），不点不会覆盖旧标定；“重新开始”清空样本；关闭时 `ImuBiasCalibrator.cancel()` 注销监听且运行中禁止关闭；
+  - `ImuBiasCalibrator.cancel()` 新增；`AccelBiasStore.save` 默认 note 改“加速度计零偏标定”；旧 `AccelBiasCalibration`（六面）保留作代码历史/对照，不再作为 UI 入口；`FieldScreen` 旧六面状态/对话框约7k字符移除；首页/标定入口文案同步；README §1/§2.3/§12/§13/§14/§9 索引已更新，`docs/function-index.md` 重生成 **912** 符号（原902）。
+- **构建安装**：`app/build/outputs/apk/release/starpos-0.9.132-M2-release.apk`，**59,285,707 B**，versionCode **184** / versionName **0.9.132-M2**，SHA-256 `C5C006C57F022E4EB5CC87022FB16C49467782CCEFF00643BA612DBEBD14DB3C`；使用 `.private/starpos-release/` release keystore 签名，证书指纹 `25f913…f012a` 与手机已装版本一致；`adb install -r` 成功（保留数据）。日志 `build/assemble-release-132-signed.log`。
+- **真机核对（未实际采新姿态）**：launch 日志 `DiagLog start build=0.9.132-M2`，DE440s `source=应用目录已有 kernel（SHA-256 校验通过）` 正常；adb 打开 现场采集→标定→①IMU 零偏标定，弹窗实际显示 `当前已存零偏：25.3, -19.6, 1.2 mg（11-22 00:27）· 等效倾斜 1.83°`、`已采姿态 0/12`、按钮“采集第 1 个姿态（静置 12 s）”；未开始采样/未保存，旧零偏保持。手机现停在任意姿态标定弹窗，等用户试采；截图 `build/bias-dialog-132.png`。未 commit/push。
+- **待用户试采后做**：读取结果（新 bias、Δ vs 旧值、等效倾斜、g/RMS/警告）评估算法与六面旧值差异；若 RMS 偏大，检查是否刻度/轴间或温漂；若需要可再加“丢弃某个姿态/重算”或椭球拟合（12参数）。
+
+## 219. 真机任意姿态试采评估（12姿态）与 App 诊断日志失效排查/修复（0.9.132→0.9.133）
+
+### 219.1 用户 12 姿态试采结果（尚未保存；旧零偏保持 active）
+
+- 手机 0.9.132-M2 结果页（未点保存）：12/12 姿态全部接受，每姿态 σ=0.003 m/s²；前6姿态约覆盖 ±X/±Y/±Z（带几度倾斜），#7–#12 为 +z 半球不同倾斜；用界面方向粗算散布特征值约 0.181/0.215/0.604（阈值0.03/0.08）→覆盖良好，无警告。
+- 界面结果：**新 bias=(25.54, −18.86, 1.18) mg；模长31.77 mg；等效倾斜1.824°；g=9.7855 m/s²；径向残差RMS=0.0081 m/s²（≈0.83 mg）；最大0.0166 m/s²（≈1.69 mg）**；逐姿态残差 −0.001,+0.007,−0.017,+0.012,−0.012,+0.004,+0.004,−0.008,+0.005,−0.004,+0.006,+0.003 m/s²，无离群；无抖动/覆盖警告。
+- 对比旧 active（高精度）：旧 (25.33192704, −19.57836125, 1.160718449) mg，模长32.036948 mg，倾斜1.83495°；界面 Δ=**(+0.21, +0.72, +0.02) mg**（差矢量模长≈0.75 mg；z几乎不变），倾斜 1.835°→1.824°（−0.011°）。按 RMS/√12 粗估单轴形式误差≈0.24 mg，差约3σ形式，但绝对量 sub-mg→工程等价。
+- 评价：**数据质量很好**；旧六面法没有明显被夹具/镜头凸起拖坏，新任意姿态结果验证旧值可信；新结果可作为新标定保存，但不保存旧值也无实质影响。g 比当地正常重力（估算约9.7937）低约0.0082 m/s²（0.84 mg），与模型只拟合球半径/未拟刻度相符，不影响零偏用途。逐姿态均值、残差与对比记录：`docs/diagnostics/imu-bias-arbitrary-pose-trial-20261223.md`；截图 `build/bias-result-user.png`。**未点保存，旧零偏仍是手机 active。**
+
+### 219.2 诊断日志“未生效”检查与修复（0.9.133-M2）
+
+- 现象：启动时 logcat `dsh-diag` 可见 DiagLog start/Ephemeris ready，但完成12姿态后 logcat 无任意姿态标定事件；app 内浏览/分享日志可能不显示当前会话。
+- 根因（代码核实，详见 `docs/diagnostics/app-diag-log-audit-20261223.md`）：
+  1. `DiagLog` 每 **20 条**才 flush 一次，MainActivity 无 onPause/onStop flush → 短会话/崩溃丢最近日志；diag.log 可能缺当前会话尾部。
+  2. `LogBrowserScreen.loadLines()` 取 `tail(2000)` 内存与 `diag.log` 末尾2000行后按 `fromFile.size >= mem.size` 二选一；磁盘历史常≥2000行，当前内存更少时**永远选旧文件**，未刷盘的新日志被整体忽略——这是“日志没生效/不更新”的主因。
+  3. Settings/Field 的 shareDiagLog 未 flush 就分享；LogBrowser 的 share 有 flush但读取仍受2影响。
+  4. 0.9.132 的 `BiasCalibrationDialog` 没有 DiagLog 埋点（12姿态操作本身没有 app 日志）。
+  5. 共享 SimpleDateFormat 在锁外格式化，存在并发风险。
+- 修复：
+  - `DiagLog.write` 每条立即 flush；格式化+ring+写文件放同一锁内，logcat 镜像在锁外；`MainActivity.onStop` flush；新增 `recent(n)`/`recentText(n)`：flush 后合并磁盘末尾 n 行与内存末尾 n 行（按最大重叠后缀/前缀去重，磁盘历史+当前会话尾部，只留 n 行），不再二选一；`writeIntoBundle` 用 recentText(1500)。
+  - `LogBrowserScreen` 改用 `DiagLog.recent(2000)`；`FieldScreen` 诊断弹窗用 `recentText(200)`、分享前 flush；`SettingsScreen.shareDiagLog` 前 flush。
+  - `BiasCalibrationDialog` 新增日志：dialog open时已存零偏、采集开始、姿态接受(#/std/均值)或拒绝(样本少/抖动大)、拟合结果(n/bias/mag/tilt/g/RMS/max/warnings)、取消/异常、手动保存/重置；`AccelBiasStore.save` 记录保存后的 bias/g/rms/note。
+  - 新增 `DiagLogMergeTest`（5：大历史+内存合并、已flush不重复、部分重叠追加后缀、空输入、截断到 n）通过。
+- 测试：默认全套回归 **82 suites / 167 tests，0 failed/error/skipped**（3m29s，日志 `build/full-tests-133.log`；含 ArbitraryPoseBiasCalibrationTest 5、DiagLogMergeTest 5）。
+- 构建（**尚未安装**）：`starpos-0.9.133-M2-release.apk`，**59,285,707 B**，versionCode **185**，SHA-256 `8F741F765FBAE9E5EDA37981231B106530C9ED93A7BF1817F7BAACCF045AB5B4`；release 证书指纹 `25f913…f012a` 与手机匹配；日志 `build/assemble-release-133-signed.log`。
+- **未安装原因**：用户手机当前停在 0.9.132 的未保存 12 姿态结果页；`adb install -r` 会杀进程丢失该结果（新标定尚未保存，旧零偏仍 active）。故先保留现场，待用户决定保存/放弃当前结果后再装 0.9.133 并做真机日志验证（打开日志/分享应见最新启动、Ephemeris、BiasCal 行，无需等20条）。未 commit/push。
+
+## 220. 0.9.134：保存按钮锁定、全屏标定页移到设置、原理/使用说明补充与真机日志/旧零偏验证
+
+- **用户已保存任意姿态结果**：0.9.132 上点过“保存并生效”后关闭结果页。0.9.134 设置页/标定页显示 `当前已存零偏：(25.5, −18.9, 1.2) mg（12-23 21:15）· 等效倾斜1.82°`；日志 `BiasCal: screen open stored bias mg=(25.54, -18.86, 1.18) savedAt=1798031716039` 证实精确新 bias `(25.54, −18.86, 1.18) mg` 已写入手机并生效（旧记录 `docs/diagnostics/imu-bias-before-arbitrary-fit.md` 保留作历史对照；active 现在是新任意姿态标定）。用户保存发生在 0.9.132（尚未含新日志埋点），所以旧版本没有 Bias save 日志，属预期。
+- **修复“保存后按钮仍有效、可重复点击”**：`BiasCalibrationScreen`（0.9.134 由 `BiasCalibrationDialog.kt` 重命名改写）新增 `saved` 状态；`AccelBiasStore.save` 成功后 `saved=true`，按钮 `enabled=!saved && !running` 且文字变“**已保存**”，显示“已保存并生效；按钮已锁定，重新采样或新增姿态后才会再次允许保存”；新增姿态（accepted）或点“重新开始”把 `saved=false` 解锁，若之前保存后再加姿态结果会更新；保存失败仍可重试；onClick 也加 `if(!saved)` 双保险防重复写入。旧日志/记录仍保留；当前手机新偏置已保存无重复保存副作用。
+- **标定入口迁移 + 全屏（解决标定时相机仍亮）**：
+  - 新 `BiasCalibrationScreen(onBack)` 是**独立全屏 Compose 页面**（非 AlertDialog），带顶部返回/标题/“全屏 · 相机不启用”，内容可滚动；`BackHandler` 在采集中拦截返回，返回按钮运行中禁用。
+  - `App.kt` 新 `showBiasCal` 路由：`else if (showBiasCal) BiasCalibrationScreen(...)`，位于常规 Tab/FieldScreen 之前；打开时 FieldScreen 不参与组合（其 onDispose 会关闭相机/IMU/GNSS），因此**不会启动相机预览**，避免预览发热/抖动/耗电；关闭后回设置页并重建设置，状态立即更新。
+  - `SettingsScreen` 新增参数 `onOpenBiasCalibration` 与“IMU 标定”分组行：“IMU 加速度计零偏标定（任意姿态拟合）… 全屏独立页面，标定时不启用相机 … 当前已存：(…) mg”；`accelBiasSummary` 显示当前已存值。
+  - `FieldScreen` 删除旧 IMU 弹窗、状态/打开入口；采集页“标定”sheet 改为“标定（外参 / 内参）”，提示“IMU 零偏已移至 设置 → IMU 加速度计零偏标定（独立全屏、标定时不启用相机）”；保留 ②外参/②b手动评估/③内参。
+  - 真机验证：设置页（0.9.134）点“IMU 加速度计零偏标定” → 进入全屏页，显示当前已存 `25.5, -18.9, 1.2 mg（12-23 21:15）· 等效倾斜1.82°`、已采0/12；清空 logcat 后进入该页仅产生 `BiasCal: screen open stored bias mg=(25.54,-18.86,1.18) savedAt=...`，无任何 Cam/Ctl 预览日志，UI 无相机预览画面（截图 `build/bias-screen-134.png`）；确认相机不启用。
+- **原理说明/使用说明/术语补充（HomeScreen）**：
+  - “原理说明”新增 `ContentSection("IMU 零偏与任意姿态拟合")`：为什么扣零偏、旧六面法、任意姿态模型 `a_i=b+g·u_i`、LM 最小化径向残差、至少6/建议8–12、抖动 σ/方向覆盖特征值/残差/g检查、只拟合 bias+g 而 3×3 尺度/轴间归 AccelMap、入口移至设置全屏无相机、保存锁定说明。
+  - 术语表新增 `任意姿态零偏拟合（模长约束）`、`等效倾斜（零偏模长）`（32mg≈1.8°）。
+  - “使用说明”：首次使用 step3 改为设置路径全屏无相机；新增 `ContentSection("IMU 零偏标定（任意姿态拟合）怎么用")`（入口/准备/采集/拒绝/判读/保存/重标，约2–4分钟）；新增 `ContentSection("诊断日志怎么用")`（入口/用途/更新，说明每条实时落盘、合并显示、采集包附1500行）；重新标定条目与首页状态提示同步（设置→IMU标定）。
+- **诊断日志真机验证（0.9.133 修复包含在 0.9.134 安装中）**：
+  - 安装 0.9.134 后，清 logcat 启动：`adb logcat -d | Select-String dsh-diag` 可见 `DiagLog start pid=19786 build=0.9.134-M2`、`MainActivity.onCreate`、`Ephemeris: DE440s ready ... bytes=32726016`、`BiasCal: screen open stored bias mg=(25.54,-18.86,1.18) savedAt=...`、`BiasCal: screen closed ...`（注意本机 adb `logcat -s dsh-diag` 对此带连字符 tag 有时输出空，改用全量 `logcat -d | Select-String dsh-diag` 可确认；App 内日志也正常）。
+  - 真机打开 设置→诊断→浏览诊断日志：页头 `diag.log · 309.3 KB · 最近 2000 行`；滚到底部可见旧历史之后是当前会话最新日志：`21:28:14.644 ... I/App: DiagLog start pid=19786 build=0.9.134-M2`、`MainActivity.onCreate`、`21:28:14.669 I/Ephemeris: DE440s ready ...`、`21:28:41.047 I/BiasCal: screen open stored bias mg=(25.54,-18.86,1.18) savedAt=1798031716039`、`21:28:48.480 I/BiasCal: screen closed samples=0 result=no saved=false`；历史+当前会话合并且无重复、当前会话日志无需等20条已可见（修复前的故障现象消失）。截图 `build/logs-134-bottom.png`。手机现停在日志页底部（供查看）。
+- **测试/构建/安装**：默认全套回归 **82 suites / 167 tests，0 failed/error/skipped**（3m31s，日志 `build/full-tests-134.log`）；`docs/function-index.md` 重生成 **916** 符号（旧912）；README 更新到0.9.134-M2(186)、hash/size、UI入口/全屏/保存锁、原理/使用说明、docs索引；Review 生成脚本动态读版本/APK SHA，重新生成 manifest 0.9.134/1DEB…（可选）。
+  - final release `starpos-0.9.134-M2-release.apk`：**59,302,095 B**，versionCode **186**，SHA-256 `1DEBD375AC03AC893AB680D7A07D370657AE099EE1228048C891AB6FF6C07E89`，release 证书指纹 `25f913…f012a`；`adb install -r` 成功，versionCode186 已运行；安装后保留标定数据（当前已存新 bias 25.54/−18.86/1.18 mg），未改外参/星垂 profile。构建日志 `build/assemble-release-134-signed.log`。
+- 未 commit/push。下一步：用户可重新到设置→IMU 标定试新全屏流程（6–12姿态）；若需要保存按钮锁定视觉验证可再采一次（代码已锁定并显示已保存）。其余待办同前（新夜天曝光、B星包有解率、AccelMap等）。

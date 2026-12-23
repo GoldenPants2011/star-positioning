@@ -2,6 +2,8 @@
 
 package com.dsh.starpos.field
 
+import com.dsh.starpos.astro.EphemerisProvider
+
 import com.dsh.starpos.astro.Moon
 import com.dsh.starpos.astro.Planets
 import com.dsh.starpos.astro.SkyContext
@@ -175,12 +177,12 @@ object JointSolver {
         val ctx = SkyContext.at(tMs)
         val site = Moon.Site(latRad, lonRad)
         val ep = when (obs.body) {
-            Body.SUN -> Moon.sunEphemerisAt(tMs)
-            Body.MOON -> Moon.ephemerisAt(tMs)
+            Body.SUN -> EphemerisProvider.sunGeocentricTod(tMs)
+            Body.MOON -> EphemerisProvider.moonGeocentricTod(tMs)
             Body.PLANET -> runCatching {
                 val b = Planets.Body.entries.firstOrNull { it.name == obs.bodyName || it.chinese == obs.bodyName }
-                if (b != null) Planets.geocentric(b, tMs) else Moon.sunEphemerisAt(tMs)
-            }.getOrElse { Moon.sunEphemerisAt(tMs) }
+                if (b != null) EphemerisProvider.planetGeocentricTod(b, tMs) else EphemerisProvider.sunGeocentricTod(tMs)
+            }.getOrElse { EphemerisProvider.sunGeocentricTod(tMs) }
         }
         return Moon.altitudeRad(site, ep, tMs, ctx.gast)
     }
@@ -216,9 +218,9 @@ object JointSolver {
             if (first != null) {
                 val ctx = SkyContext.at(first.utcMs)
                 val ep = when (first.body) {
-                    Body.SUN -> Moon.sunEphemerisAt(first.utcMs)
-                    Body.MOON -> Moon.ephemerisAt(first.utcMs)
-                    Body.PLANET -> Planets.geocentric(
+                    Body.SUN -> EphemerisProvider.sunGeocentricTod(first.utcMs)
+                    Body.MOON -> EphemerisProvider.moonGeocentricTod(first.utcMs)
+                    Body.PLANET -> com.dsh.starpos.astro.EphemerisProvider.planetGeocentricTod(
                         Planets.Body.entries.firstOrNull { it.name == first.bodyName || it.chinese == first.bodyName } ?: Planets.Body.VENUS,
                         first.utcMs,
                     )

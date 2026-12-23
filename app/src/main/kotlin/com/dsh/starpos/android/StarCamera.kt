@@ -76,6 +76,8 @@ class StarCamera(private val context: Context) {
         val captureMs: Long = 0L,
         val analyzeMs: Long = 0L,
         val error: String = "",
+        /** 找星模式：通过暗背景/小面积/近圆过滤后的候选星数量（count 是原始亮点总数）。 */
+        val starCandidateCount: Int = 0,
     )
 
     private val manager: CameraManager =
@@ -91,6 +93,8 @@ class StarCamera(private val context: Context) {
     private var probeHeight = 0
 
     @Volatile private var probeLum: FloatArray? = null
+    /** 与增强预览同一份多帧堆叠亮度（全幅、未裁 ROI），供找星探测对齐“看得见的星”。 */
+    @Volatile private var probeStackLum: FloatArray? = null
     @Volatile private var probeFrameAt = 0L
     @Volatile private var probeDims = 0
     @Volatile private var probeTargetAdded = false
@@ -528,6 +532,7 @@ class StarCamera(private val context: Context) {
             mean[i] = if (used >= 3) (s - mn - mx) / (used - 2) else s / used
         }
         dispFrameMs = now
+        probeStackLum = mean.copyOf()
         // ROI 放大
         val z = previewZoom.coerceIn(1, 4)
         var ww = w
@@ -591,6 +596,7 @@ class StarCamera(private val context: Context) {
     fun resetProbe() {
         DiagLog.i("Cam", "resetProbe")
         probeLum = null
+        probeStackLum = null
         probeFrameAt = 0L
         probeDims = 0
         dispFrames = arrayOfNulls(4)
@@ -600,12 +606,15 @@ class StarCamera(private val context: Context) {
     /** 预览探测：返回亮星位置（归一化）与可能的月/日圆面，供预览上画框。 */
     fun probeStars(exposureNs: Long, iso: Int): PreviewProbe {
         if (inCapture) return PreviewProbe()
-        val lum = probeLum
+        val rawLum = probeLum
             ?: return PreviewProbe(error = "预览流尚未出帧（探测目标=${if (probeTargetAdded) "已加" else "未加"}）")
         if (probeFrameAt == 0L) {
             runCatching { applyPreviewRequest() }
             return PreviewProbe(error = "预览流尚未出帧（已重装请求）")
         }
+        val lum = if (enhanceEnabled) {
+            probeStackLum?.takeIf { it.size == rawLum.size } ?: rawLum
+        } else rawLum
         val age = System.currentTimeMillis() - probeFrameAt
         if (age > 1500) {
             resetProbe()
@@ -629,22 +638,50 @@ class StarCamera(private val context: Context) {
                     (lum[i0] + lum[i0 + 1] + lum[r1 + x * 2] + lum[r1 + x * 2 + 1]) / 4f
             }
         }
-        val probe = analyzeProbe(small, w2, h2)
+        val probe = analyzeProbe(small, w2, h2, thresholdSigma = if (lum !== rawLum) 5.0 else 6.0)
         return probe.copy(captureMs = age, analyzeMs = System.currentTimeMillis() - t0)
     }
 
     private var probeTick = 0
 
-    private fun analyzeProbe(lum: FloatArray, w: Int, h: Int): PreviewProbe {
-        val det = FrameAnalyzer.analyze(lum, w, h, thresholdSigma = 6.0, maxComponents = 4000)
+    private fun analyzeProbe(lum: FloatArray, w: Int, h: Int, thresholdSigma: Double = 6.0): PreviewProbe {
+        val det = FrameAnalyzer.analyze(lum, w, h, thresholdSigma = thresholdSigma, maxComponents = 4000)
         var sum = 0.0
         for (v in lum) sum += v
         val mean = (sum / lum.size).toFloat()
-        val blobs = det.detections
-            .filter { it.aspect < 2.5 && it.area >= 2 && it.area < 401 && !it.saturated }
+        /**
+         * 锁星候选必须是“暗背景上的孤立小亮点”。
+         * 旧逻辑只按 peak 取前 6 个：真实夜空里有建筑/灯牌/亮纹理时，这些大块或高纹理
+         * 目标的峰值经常压过星星，锁星圈就会画到建筑上（2026-12-22 02:44 截图复现）。
+         * 因此收紧为小面积、近圆、未饱和，并要求周围暗环背景低且与亮点有足够对比；
+         * 按“峰值 − 环形背景”排序。
+         */
+        fun ringStats(cx: Double, cy: Double, r: Double): Pair<Double, Double> {
+            var s = 0.0; var s2 = 0.0; var n = 0
+            for (ring in 0 until 3) {
+                val rr = r * (1.0 + 0.25 * ring)
+                for (k in 0 until 24) {
+                    val a = k * Math.PI * 2 / 24.0
+                    val xx = (cx + rr * Math.cos(a)).toInt(); val yy = (cy + rr * Math.sin(a)).toInt()
+                    if (xx in 0 until w && yy in 0 until h) {
+                        val v = lum[yy * w + xx].toDouble(); s += v; s2 += v * v; n++
+                    }
+                }
+            }
+            if (n == 0) return Double.MAX_VALUE to Double.MAX_VALUE
+            val m = s / n
+            return m to kotlin.math.sqrt((s2 / n - m * m).coerceAtLeast(0.0))
+        }
+        val starCandidates = det.detections
+            .filter { it.aspect < 2.0 && it.area in 2..40 && !it.saturated }
+            .mapNotNull { d ->
+                val (bg, sd) = ringStats(d.x, d.y, kotlin.math.max(5.0, kotlin.math.sqrt(d.area.toDouble()) * 2.0))
+                // 夜空原始均值很低；亮墙/金属/灯牌周围背景明显更亮或更不稳。
+                if (bg > 0.28 || sd > 0.10 || d.peak < bg + 0.06) return@mapNotNull null
+                PreviewBlob((d.x / w).toFloat(), (d.y / h).toFloat(), (d.peak - bg).coerceAtLeast(0.0).toFloat())
+            }
             .sortedByDescending { it.peak }
-            .take(6)
-            .map { PreviewBlob((it.x / w).toFloat(), (it.y / h).toFloat(), it.peak.toFloat()) }
+        val blobs = starCandidates.take(6)
         var diskMark: PreviewBlob? = null
         probeTick++
         // 圆面拟合较贵：月亮模式每次都做，找星模式隔次做
@@ -693,6 +730,7 @@ class StarCamera(private val context: Context) {
             blobs = blobs,
             disk = diskMark,
             frameMean = mean,
+            starCandidateCount = starCandidates.size,
         )
     }
 

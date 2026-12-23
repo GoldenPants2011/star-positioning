@@ -24,19 +24,12 @@ import androidx.core.content.FileProvider
 import com.dsh.starpos.android.DiagLog
 import java.io.File
 
-/** 诊断日志浏览：最近 3000 行，按级别着色；可刷新/分享。 */
+/** 诊断日志浏览：最近 2000 行（磁盘历史+当前进程内存合并），按级别着色；可刷新/分享。 */
 @Composable
 fun LogBrowserScreen(onBack: () -> Unit) {
     BackHandler { onBack() }
     val context = LocalContext.current
-    fun loadLines(): List<String> {
-        val mem = DiagLog.tail(2000)
-        val f = DiagLog.file()
-        val fromFile = runCatching {
-            f?.readLines()?.takeLast(2000)
-        }.getOrNull().orEmpty()
-        return if (fromFile.size >= mem.size) fromFile else mem
-    }
+    fun loadLines(): List<String> = DiagLog.recent(2000)
     var lines by remember { mutableStateOf(loadLines()) }
     val file: File? = DiagLog.file()
     var filter by remember { mutableStateOf(0) }

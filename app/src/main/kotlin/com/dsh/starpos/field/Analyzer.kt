@@ -2,6 +2,8 @@
 
 package com.dsh.starpos.field
 
+import com.dsh.starpos.astro.EphemerisProvider
+
 import com.dsh.starpos.astro.DeviceFrame
 import com.dsh.starpos.astro.ErrorEllipse
 import com.dsh.starpos.astro.FrameAnalyzer
@@ -105,7 +107,9 @@ object FieldAnalyzer {
         } ?: accelBiasOverride
         val accelMapEff: DoubleArray? = manifest.accelMap ?: accelMapOverride
 
-        val index = SkyIndex(catalog)
+        // 恒星自行从星表参考历元传播到本次拍摄时刻（同一会话内逐帧差异可忽略）
+        val epochJd = reader.frameMetas().firstOrNull()?.let { SkyContext.at(it.utcMs).jdTt } ?: com.dsh.starpos.astro.AstroTime.J2000
+        val index = SkyIndex(catalog, epochJd = epochJd)
         val solverCache = HashMap<String, PlateSolver>()
         fun solverFor(width: Int, height: Int): PlateSolver {
             val cam = intrinsics.toCameraIntrinsics(width, height)
@@ -410,7 +414,7 @@ object FieldAnalyzer {
             }
             for (meta in if (truth != null) reader.frameMetas() else emptyList()) {
                 val loaded = runCatching { reader.loadFrame(meta.index) }.getOrNull() ?: continue
-                val sun = runCatching { com.dsh.starpos.astro.Moon.sunEphemerisAt(meta.utcMs) }.getOrNull() ?: continue
+                val sun = runCatching { com.dsh.starpos.astro.EphemerisProvider.sunGeocentricTod(meta.utcMs) }.getOrNull() ?: continue
                 val peak = detectSunPeak(loaded.luminance, loaded.width, loaded.height) ?: continue
                 val cam = intrinsics.toCameraIntrinsics(loaded.width, loaded.height)
                 // 太阳半径 696,340 km；不能用 Ephemeris.angularRadiusRad（那是按月球半径算的）
@@ -496,7 +500,7 @@ object FieldAnalyzer {
                 if (meta.index in sunFrames) continue   // 该帧拍到的是太阳，不做月面拟合
                 val loaded = runCatching { reader.loadFrame(meta.index) }.getOrNull() ?: continue
                 val ephem = runCatching {
-                    com.dsh.starpos.astro.Moon.ephemerisAt(meta.utcMs)
+                    com.dsh.starpos.astro.EphemerisProvider.moonGeocentricTod(meta.utcMs)
                 }.getOrNull() ?: continue
                 val fit = com.dsh.starpos.astro.Moon.fitDisk(
                     loaded.luminance, loaded.width, loaded.height,
@@ -588,7 +592,7 @@ object FieldAnalyzer {
             for (meta in reader.frameMetas()) {
                 val loaded = runCatching { reader.loadFrame(meta.index) }.getOrNull() ?: continue
                 val cam = intrinsics.toCameraIntrinsics(loaded.width, loaded.height)
-                val moon = runCatching { com.dsh.starpos.astro.Moon.ephemerisAt(meta.utcMs) }.getOrNull() ?: continue
+                val moon = runCatching { com.dsh.starpos.astro.EphemerisProvider.moonGeocentricTod(meta.utcMs) }.getOrNull() ?: continue
                 val fit = com.dsh.starpos.astro.Moon.fitDisk(
                     loaded.luminance, loaded.width, loaded.height,
                     minAreaPx = Math.max(32, loaded.width * loaded.height / 20000), minRadiusPx = 2.5,
@@ -605,7 +609,7 @@ object FieldAnalyzer {
                 for (v in sortedPix) madSum += Math.abs(v - med)
                 val pixSigma = (madSum / sortedPix.size * 1.4826).toFloat()
                 for (body in if (truth != null) planets else emptyList()) {
-                    val ep = runCatching { com.dsh.starpos.astro.Planets.geocentric(body, meta.utcMs) }.getOrNull() ?: continue
+                val ep = runCatching { com.dsh.starpos.astro.EphemerisProvider.planetGeocentricTod(body, meta.utcMs) }.getOrNull() ?: continue
                     val sepDeg = Math.toDegrees(
                         com.dsh.starpos.astro.V.angle(
                             com.dsh.starpos.astro.V.fromRaDec(moon.raRad, moon.decRad),
@@ -731,7 +735,7 @@ object FieldAnalyzer {
                     for (m in shorts) {
                         val loaded = runCatching { reader.loadFrame(m.index) }.getOrNull() ?: continue
                         val cam = intrinsics.toCameraIntrinsics(loaded.width, loaded.height)
-                        val ep = runCatching { com.dsh.starpos.astro.Moon.ephemerisAt(m.utcMs) }.getOrNull() ?: continue
+                        val ep = runCatching { com.dsh.starpos.astro.EphemerisProvider.moonGeocentricTod(m.utcMs) }.getOrNull() ?: continue
                         val expectedPx = Math.tan(ep.angularRadiusRad) * cam.fx
                         val fit = com.dsh.starpos.astro.Moon.fitDisk(
                             loaded.luminance, loaded.width, loaded.height, minAreaPx = 32, minRadiusPx = 2.5,
@@ -767,7 +771,7 @@ object FieldAnalyzer {
                                 loaded.luminance, loaded.width, loaded.height, thresholdSigma = 6.0,
                             )
                             for (body in planets) {
-                                val ep = runCatching { com.dsh.starpos.astro.Planets.geocentric(body, m.utcMs) }.getOrNull() ?: continue
+                val ep = runCatching { com.dsh.starpos.astro.EphemerisProvider.planetGeocentricTod(body, m.utcMs) }.getOrNull() ?: continue
                                 val sepDeg = Math.toDegrees(
                                     com.dsh.starpos.astro.V.angle(
                                         com.dsh.starpos.astro.V.fromRaDec(near.ep.raRad, near.ep.decRad),
@@ -950,6 +954,15 @@ object FieldAnalyzer {
         accelBias: DoubleArray? = null,
         accelMap: DoubleArray? = null,
     ): GravityEstimate {
+        // P1 默认：曝光中点窗口 + 陀螺姿态补偿；样本不足时回退旧路径。
+        val bEff = accelBias ?: FieldAnalyzer.accelBias
+        val sEff = accelMap ?: FieldAnalyzer.accelMap
+        val comp = GravityWindow.estimate(imu, meta, sensorOrientation, bEff, sEff, anchorNs)
+        if (comp != null) {
+            return if (extrinsic == null) comp else GravityEstimate(
+                extrinsic.applyTo(comp.upCam), comp.sigmaDeg, comp.isStatic, comp.samples,
+            )
+        }
         // 优先用曝光开始时刻（SENSOR_TIMESTAMP，REALTIME 基准）；用"拍完的时刻"会引入约 1 s 手持晃动误差
         val anchor = when {
             anchorNs > 0L -> anchorNs
@@ -1075,9 +1088,6 @@ object FieldAnalyzer {
         out.writeText(JsonText.write(map), Charsets.UTF_8)
     }
 }
-
-
-
 
 
 

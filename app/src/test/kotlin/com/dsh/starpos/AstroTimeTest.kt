@@ -7,6 +7,7 @@ import com.dsh.starpos.astro.AstroTime
 import com.dsh.starpos.astro.Nutation
 import com.dsh.starpos.astro.Precession
 import com.dsh.starpos.astro.V
+import com.dsh.starpos.astro.apply
 import com.dsh.starpos.astro.DEG
 import com.dsh.starpos.astro.norm2pi
 import com.dsh.starpos.astro.radToArcsec
@@ -70,6 +71,24 @@ class AstroTimeTest {
         for (i in 0..2) for (j in 0..2) {
             assertEquals(if (i == j) 1.0 else 0.0, mmt[i][j], 1e-9)
         }
+    }
+
+    @Test
+    fun `岁差正向回归 2026 年 J2000 春分点应向东移动约 0点34 度`() {
+        // 2026-12-22 12:00 UTC 的 TT 近似；章动约角秒级，不影响 0.34° 方向判据
+        val jdTt = AstroTime.ttFromUtc(AstroTime.julianDay(2026, 12, 22, 12, 0, 0.0))
+        val m = Precession.matrix(jdTt)
+        val v = apply(m, doubleArrayOf(1.0, 0.0, 0.0))
+        val raDeg = Math.toDegrees(Math.atan2(v[1], v[0]))
+        val decDeg = Math.toDegrees(Math.asin(v[2]))
+        assertTrue("RA 应约 +0.3456°，实际 $raDeg", raDeg in 0.33..0.36)
+        assertTrue("Dec 应约 +0.1502°，实际 $decDeg", decDeg in 0.14..0.16)
+        val tod = Precession.icrsToTod(jdTt)
+        val vt = apply(tod, doubleArrayOf(1.0, 0.0, 0.0))
+        val raTod = Math.toDegrees(Math.atan2(vt[1], vt[0]))
+        val decTod = Math.toDegrees(Math.asin(vt[2]))
+        assertTrue("TOD RA 应约 +0.34°，实际 $raTod", raTod in 0.33..0.36)
+        assertTrue("TOD Dec 应约 +0.15°，实际 $decTod", decTod in 0.13..0.17)
     }
 
     @Test

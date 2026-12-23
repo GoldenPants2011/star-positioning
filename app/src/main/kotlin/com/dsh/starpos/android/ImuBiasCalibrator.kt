@@ -9,7 +9,7 @@ import android.hardware.SensorEventListener
 import android.hardware.SensorManager
 import java.io.File
 
-/** 采集单个姿态的静止加速度均值（用于六位置零偏标定）。 */
+/** 采集单个姿态的静止加速度均值（用于任意姿态/旧六位置零偏标定）。 */
 class ImuBiasCalibrator(context: Context) : SensorEventListener {
 
     private val sm = context.getSystemService(Context.SENSOR_SERVICE) as SensorManager
@@ -49,6 +49,12 @@ class ImuBiasCalibrator(context: Context) : SensorEventListener {
         return mean to lastStd
     }
 
+    /** 取消/关闭弹窗时调用：停止采集并注销监听，不把半截数据当成一个姿态。 */
+    fun cancel() {
+        collecting = false
+        runCatching { sm.unregisterListener(this) }
+    }
+
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
 
     override fun onSensorChanged(event: SensorEvent) {
@@ -81,13 +87,20 @@ object AccelBiasStore {
         )
     }.getOrNull()
 
-    fun save(context: Context, bias: DoubleArray, g: Double, rms: Double, note: String = "六位置法标定"): Boolean =
+    fun save(context: Context, bias: DoubleArray, g: Double, rms: Double, note: String = "加速度计零偏标定"): Boolean =
         runCatching {
             val f = File(context.filesDir, FILE)
             f.writeText(
                 """{"bx":${bias[0]},"by":${bias[1]},"bz":${bias[2]},"g":$g,"rms":$rms,"note":"$note","saved_at":${System.currentTimeMillis()}}""",
             )
             apply(bias)
+            DiagLog.i(
+                "Bias",
+                "saved bias mg=(%.3f, %.3f, %.3f) g=%.4f rms=%.4f note=%s".format(
+                    bias[0] / 9.80665 * 1000.0, bias[1] / 9.80665 * 1000.0, bias[2] / 9.80665 * 1000.0,
+                    g, rms, note,
+                ),
+            )
             true
         }.getOrDefault(false)
 
@@ -122,4 +135,3 @@ object AccelBiasStore {
         applyMap(loadMap(context))
     }
 }
-
