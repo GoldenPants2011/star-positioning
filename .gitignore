@@ -12,9 +12,8 @@ local.properties
 *.aab
 *.iml
 .idea/
-# === 发布归档（仅 release/ 下的发布 APK 纳入版本库）===
-!release/
-!release/*.apk
+# === 发布归档（APK 不纳入版本库，改用 GitHub Releases 分发）===
+release/*.apk
 # === 系统/工具 ===
 Thumbs.db
 .DS_Store
