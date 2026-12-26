@@ -9,8 +9,8 @@ import kotlin.math.*
  *
  * 精度声明（M1）：
  *  - 岁差：IAU 2006 (P03) 完全多项式，误差 < 0.001″/世纪量级；
- *  - 章动：IAU 2000A 截断到 20 个主项（误差 < 0.1″），完整 1365 项系列属于依赖项；
- *  - 光行差：一阶年周光行差，使用低精度太阳位置（误差 < 0.01″）；
+ *  - 章动：Meeus 表 22.A（IAU 1980 20 个主项；相对 IAU 2000A 量级约 1″，完整系列属于依赖项）；
+ *  - 光行差：一阶年周光行差，使用低精度太阳位置与年平均 β（相对 ERFA 误差约 0.3″）；
  *  - 折射：Bennett 1982 / Saemundsson 公式 + 气压温度修正。
  * 目标 T0（3σ ≤ 0.02° = 72″），上述截断远小于目标，故可接受；但报告中必须标注模型版本。
  */
@@ -158,10 +158,11 @@ object Precession {
             0.000028596 * t * t * t * t - 0.0000002904 * t * t * t * t * t).arcsecToRad()
         val theta = (2004.191903 * t - 0.4294934 * t * t - 0.04182264 * t * t * t -
             0.000007089 * t * t * t * t - 0.0000001274 * t * t * t * t * t).arcsecToRad()
-        // 正向 ICRS/J2000 → MeanDate（本文件 r3/r2 已带 Meeus 反向约定：
-        // r3(a)=rotZ(-a), r2(a)=rotY(-a)）。旧式 r3(-z),r2(theta),r3(-zeta)
-        // 得到的是该矩阵的转置（反岁差），会引入约 0.7° 指向误差。
-        return mul3(r3(zeta), r2(-theta), r3(z))
+        // ICRS/J2000 → 当日平赤道平春分点：Meeus 21.4 顺序 R3(-z)·R2(theta)·R3(-zeta)。
+        // 本文件 r3(a)=rotZ(-a)、r2(a)=rotY(-a)，所以写成 r3(z)·r2(-theta)·r3(zeta)。
+        // 2026-12-25 修正 zeta/z 左右顺序（此前写反，2026 年约 0.014″，量级可忽略但顺序应与公式一致）；
+        // IAU 2006 的 ~0.02″ ICRS 框架偏差未包含（对当前目标可忽略）。α=0,δ=0 在 2026 年 RA≈+0.3456°、Dec≈+0.1501°。
+        return mul3(r3(z), r2(-theta), r3(zeta))
     }
 
     /** 章动矩阵：当日平赤道 → 真赤道。 */
@@ -169,7 +170,10 @@ object Precession {
         val epsA = Nutation.meanObliquity(jdTt)
         val dPsi = Nutation.deltaPsi(jdTt)
         val dEps = Nutation.deltaEps(jdTt)
-        return mul3(r1(-(epsA + dEps)), r3(-dPsi), r1(epsA))
+        // 与 ERFA iauNumat 一致：N = R1(-(epsA+dEps))·R3(-dPsi)·R1(epsA)。
+        // 因为 r1(a)=R1(-a)、r3(a)=R3(-a)，即 r1(epsA+dEps)·r3(dPsi)·r1(-epsA)。
+        // 2026-12-25 修复：旧写法把三个旋转的符号全写反（Δψ 对 RA 的改正方向相反，2026-12 误差约 19″）。
+        return mul3(r1(epsA + dEps), r3(dPsi), r1(-epsA))
     }
 
     /** ICRS → 真赤道真春分点（TOD），不含光行差。 */
@@ -178,7 +182,7 @@ object Precession {
 }
 
 object Aberration {
-    /** 地球速度矢量方向（ICRS 单位向量）与 |v|/c。低精度太阳位置，误差远小于 0.01″。 */
+    /** 地球速度矢量方向（ICRS 单位向量）与 |v|/c。低精度太阳位置 + 年平均 β；一阶光行差误差约 0.3″ 量级。 */
     fun earthVelocity(jdTt: Double): Pair<DoubleArray, Double> {
         val t = AstroTime.centuriesSinceJ2000(jdTt)
         val l0 = 280.46646 + 36000.76983 * t + 0.0003032 * t * t
@@ -186,8 +190,10 @@ object Aberration {
         val c = (1.914602 - 0.004817 * t - 0.000014 * t * t) * sin(m) +
             (0.019993 - 0.000101 * t) * sin(2 * m) + 0.000289 * sin(3 * m)
         val sunLon = (l0 + c) * DEG
-        // 地球速度方向 = 日心黄经 + 90°（地球公转方向）
-        val velLon = sunLon + PI / 2
+        // 太阳地心真黄经与地球日心真黄经差 180°；地球公转速度方向 = 地球日心黄经 + 90°
+        // = 太阳地心真黄经 - 90°。2026-12-25 修复：旧写法 +90° 正好把地球速度方向取反，
+        // 会让周年光行差从正确方向变成反向（一阶误差约 2×20.5″）。
+        val velLon = sunLon - PI / 2
         val eps = Nutation.meanObliquity(jdTt)
         val x = cos(velLon)
         val y = sin(velLon) * cos(eps)

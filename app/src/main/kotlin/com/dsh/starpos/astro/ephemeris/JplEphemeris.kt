@@ -49,15 +49,15 @@ object JplEphemeris {
         return tt + 0.001657 * kotlin.math.sin(g)
     }
 
-    private fun eph(v: DoubleArray): Moon.Ephemeris {
+    private fun eph(v: DoubleArray, phaseAngleRad: Double = 0.0): Moon.Ephemeris {
         val d = sqrt(v[0]*v[0] + v[1]*v[1] + v[2]*v[2])
         val ra = Math.atan2(v[1], v[0]).let { if (it < 0) it + 2 * Math.PI else it }
-        return Moon.Ephemeris(ra, Math.asin((v[2] / d).coerceIn(-1.0, 1.0)), d, 0.0)
+        return Moon.Ephemeris(ra, Math.asin((v[2] / d).coerceIn(-1.0, 1.0)), d, phaseAngleRad)
     }
 
-    private fun toTod(v: DoubleArray, utcMs: Long): Moon.Ephemeris {
+    private fun toTod(v: DoubleArray, utcMs: Long, phaseAngleRad: Double = 0.0): Moon.Ephemeris {
         val p = Precession.icrsToTod(SkyContext.at(utcMs).jdTt)
-        return eph(apply(p, v))
+        return eph(apply(p, v), phaseAngleRad)
     }
 
     /**
@@ -113,9 +113,27 @@ object JplEphemeris {
         return toTod(v, utcMs)
     }
 
+    /**
+     * 月相角（rad，0=满月，π=新月）：从月球看“地球方向”与“太阳方向”的夹角。
+     * 旧实现所有天体一律返回 0，导致 DE440s 下月亮 illuminatedFraction 恒为 1；
+     * 依赖亮部占比的质量门控会把不满月误判成亮部偏差过大而拒绝。
+     */
+    private fun moonPhaseAngleRad(tdb: Double, moonRelEarth: DoubleArray): Double {
+        val sunRelEarth = add(vec(0, 10, tdb), earth(tdb), -1.0)
+        val toEarth = doubleArrayOf(-moonRelEarth[0], -moonRelEarth[1], -moonRelEarth[2])
+        val toSun = doubleArrayOf(
+            sunRelEarth[0] - moonRelEarth[0],
+            sunRelEarth[1] - moonRelEarth[1],
+            sunRelEarth[2] - moonRelEarth[2],
+        )
+        val cosA = V.dot(V.unit(toEarth), V.unit(toSun)).coerceIn(-1.0, 1.0)
+        return Math.acos(cosA)
+    }
+
     fun moonGeocentricTod(utcMs: Long): Moon.Ephemeris {
         val tdb = tdbSec(utcMs)
-        return toTod(moonGeo(tdb), utcMs)
+        val geo = moonGeo(tdb)
+        return toTod(geo, utcMs, moonPhaseAngleRad(tdb, geo))
     }
 
     /**
@@ -123,7 +141,13 @@ object JplEphemeris {
      * 减去观测时刻 WGS84 椭球站心向量 → 一阶周年光行差 → ICRS→TOD（岁差+章动）。
      * 不含大气折射；太阳角半径请用 696340 km / distanceKm，不能用 Moon.Ephemeris.angularRadiusRad。
      */
-    private fun topoApparent(geoRelEarth: DoubleArray, utcMs: Long, latDeg: Double, lonDeg: Double): Moon.Ephemeris {
+    private fun topoApparent(
+        geoRelEarth: DoubleArray,
+        utcMs: Long,
+        latDeg: Double,
+        lonDeg: Double,
+        phaseAngleRad: Double = 0.0,
+    ): Moon.Ephemeris {
         val ctx = SkyContext.at(utcMs)
         val p = Precession.icrsToTod(ctx.jdTt)
         val obsIcr = observerIcr(latDeg, lonDeg, ctx, p)
@@ -131,7 +155,7 @@ object JplEphemeris {
         val len = V.norm(topoIcr)
         // 一阶年周光行差（~20″）在 ICRS 方向上加；再转 TOD。
         val aberrIcr = V.scale(Aberration.apply(V.unit(topoIcr), ctx.jdTt), len)
-        return eph(apply(p, aberrIcr))
+        return eph(apply(p, aberrIcr), phaseAngleRad)
     }
 
     /** 对给定“相对地球中心”的目标函数做光行时迭代，期间地球固定在观测时刻。 */
@@ -173,7 +197,8 @@ object JplEphemeris {
     fun moonApparentTopocentric(utcMs: Long, latDeg: Double, lonDeg: Double): Moon.Ephemeris {
         val baseTdb = tdbSec(utcMs)
         val earthAtBase = earth(baseTdb)
+        val geoPhase = moonGeo(baseTdb)
         val geo = lightTimeGeocentric(baseTdb) { t -> V.sub(add(vec(0, 3, t), vec(3, 301, t)), earthAtBase) }
-        return topoApparent(geo, utcMs, latDeg, lonDeg)
+        return topoApparent(geo, utcMs, latDeg, lonDeg, moonPhaseAngleRad(baseTdb, geoPhase))
     }
 }

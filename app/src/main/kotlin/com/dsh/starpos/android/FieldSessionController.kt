@@ -174,6 +174,8 @@ class FieldSessionController(private val context: Context) {
     val aimPairs: List<String> = emptyList(),
     /** 对准辅助状态（有/无 GNSS、是否需要手动位置等）。 */
     val aimNote: String = "",
+    /** 0.9.139：系统GPS开关开启且当前有新鲜、可信的GPS实时定位（仅此时显示方位参考；否则显示相互角距）。 */
+    val aimGpsAvailable: Boolean = false,
     // ---- 水镜辅助（预测直射像/反射像位置 + 托盘距离）----
     val mirrorEnabled: Boolean = false,
     val mirrorHeightM: Double = 0.4,
@@ -257,9 +259,20 @@ class FieldSessionController(private val context: Context) {
         ca.start()
         compassAim = ca
         aimJob = scope.launch {
+            var lastAvail: Boolean? = null
+            var tick = 0
             while (isActive) {
-                runCatching { updateAim(ca) }
-                delay(2_000)
+                // 实时响应系统GPS状态：0.5s 检测一次开关/新鲜GPS定位是否变化，变化立即刷新；否则每2s周期刷新
+                val avail = runCatching {
+                    gnssRecorder.providerEnabled &&
+                        (gnssRecorder.bestLive(15_000L)?.provider?.startsWith("gps") == true)
+                }.getOrDefault(false)
+                if (avail != lastAvail || tick % 4 == 0) {
+                    lastAvail = avail
+                    runCatching { updateAim(ca) }
+                }
+                tick++
+                delay(500)
             }
         }
     }
@@ -270,7 +283,10 @@ class FieldSessionController(private val context: Context) {
         val pitch = ca.cameraPitchDeg
         val bodies = ArrayList<String>()
         val pairs = ArrayList<String>()
-        val fix = runCatching { gnssRecorder.bestLive() }.getOrNull()
+        // 只接受系统GPS开启且有新鲜GPS实时定位；网络定位/过期GPS不算“GPS可用”。
+        val providerOn = runCatching { gnssRecorder.providerEnabled }.getOrDefault(false)
+        val fix = runCatching { gnssRecorder.bestLive(15_000L) }.getOrNull()
+            ?.takeIf { providerOn && it.provider.startsWith("gps") }
         val now = System.currentTimeMillis()
         val gast = SkyContext.at(now).gast
         data class Body(val name: String, val alt: Double, val az: Double, val ra: Double, val dec: Double)
@@ -337,19 +353,19 @@ class FieldSessionController(private val context: Context) {
             bodies.add("候选天体：%s（高度/方位未知）".format(list.joinToString("、") { it.name }))
             for ((a, b, sep) in pairList.take(4)) {
                 val ok = fov == null || sep <= fov
-                pairs.add("%s + %s：角距 %.1f°%s ← %s".format(
+                pairs.add("相互角距：%s + %s = %.1f°%s ← %s".format(
                     a.name, b.name, sep,
                     if (fov != null) "（视场对角 %.0f°）".format(fov) else "",
                     if (ok) "理论上可同框" else "角距过大，可能不同框",
                 ))
             }
         }
-        val aimNote = if (fix == null) {
-            "无 GNSS：无法计算高度/方位/地平线，以下只显示天体相互角距与视场关系（月亮视差约 1°）"
-        } else {
-            "GNSS 定位：%.5f, %.5f（±%.0f m），高度/方位可用".format(
+        val aimNote = when {
+            fix != null -> "GNSS 定位：%.5f, %.5f（±%.0f m），方位/高度参考可用".format(
                 fix.lat, fix.lon, runCatching { fix.accuracyM }.getOrDefault(Double.NaN),
             )
+            !providerOn -> "系统GPS已关闭：无法给出方位参考；以下为候选天体相互角距（只依赖赤经/赤纬/时间，不依赖位置）"
+            else -> "GPS已开启但暂无可用实时GPS定位（需新鲜/精度/卫星/完整性通过）：无法给出方位参考；以下为候选天体相互角距（不依赖位置）"
         }
         var mirrorInfo = ""
         var mirrorMarks: List<PreviewMark> = emptyList()
@@ -367,6 +383,7 @@ class FieldSessionController(private val context: Context) {
             aimBodies = bodies,
             aimPairs = pairs,
             aimNote = aimNote,
+            aimGpsAvailable = fix != null,
             mirrorEnabled = mirrorEnabled,
             mirrorHeightM = mirrorHeightM,
             mirrorInfo = mirrorInfo,
@@ -497,6 +514,25 @@ class FieldSessionController(private val context: Context) {
      * 进入采集页就打开相机预览（不等用户点"开始采集"）。
      * 之前只有点采集才 open()，且会话只建一次：TextureView 晚到就永远黑屏。
      */
+    /** 打开全屏标定弹窗前调用：释放相机并停止预览/找星/对准任务；不取消 controller scope，关闭弹窗可重新 openPreview。 */
+    fun pausePreview() {
+        starProbeJob?.cancel()
+        aimJob?.cancel()
+        shakeJob?.cancel()
+        runCatching { compassAim?.stop() }
+        compassAim = null
+        runCatching { shakeMonitor.stop() }
+        runCatching { camera?.close() }
+        camera = null
+        opening = false
+        _state.value = _state.value.copy(
+            cameraStatus = "标定中（相机已暂停）",
+            previewBitmap = null,
+            previewMarks = emptyList(),
+        )
+        DiagLog.i("Ctl", "preview paused for calibration; camera closed")
+    }
+
     fun openPreview(textureView: TextureView?) {
         val cam = camera ?: runCatching {
             StarCamera(context).also {
@@ -1722,8 +1758,6 @@ class FieldSessionController(private val context: Context) {
         scope.cancel()
     }
 }
-
-
 
 
 

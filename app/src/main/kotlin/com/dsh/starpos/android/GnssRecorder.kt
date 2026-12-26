@@ -13,6 +13,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
 import androidx.core.content.ContextCompat
+import com.dsh.starpos.core.GnssTimeTrustGate
 import com.dsh.starpos.field.GnssRow
 import java.util.ArrayDeque
 import java.util.concurrent.CopyOnWriteArrayList
@@ -28,6 +29,21 @@ import java.util.concurrent.CopyOnWriteArrayList
  *  - 记录卫星数与定位级别，供预检与采集包诊断。
  */
 class GnssRecorder(private val context: Context) {
+
+    /** GNSS 时间样本：UTC 与对应单调时钟，用于跨时延外推当前真实 UTC。 */
+    data class TimeSample(
+        val utcMs: Long,
+        val elapsedRealtimeMs: Long,
+        val ageSec: Double,
+        val satellitesUsed: Int,
+        val accuracyM: Double,
+    )
+
+    data class TimeTrust(
+        val trusted: Boolean,
+        val reason: String,
+        val sample: TimeSample? = null,
+    )
 
     enum class Permission { FINE, COARSE, NONE }
 
@@ -270,6 +286,41 @@ class GnssRecorder(private val context: Context) {
             compareByDescending<Fix> { it.row.provider.startsWith("gps") }
                 .thenBy { it.row.accuracyM },
         ).first().row
+    }
+
+    /**
+     * 0.9.139：GNSS 时间可信安全闸 + 采样。
+     * 只使用实时 GPS provider 的定位（网络定位、lastKnown、过期定位一律拒绝）；
+     * 同时检查系统GPS开关、权限、新鲜度、精度、卫星数与 GNSS 完整性 level=="OK"。
+     */
+    fun trustedTimeSample(maxAgeMs: Long = GnssTimeTrustGate.DEFAULT_MAX_AGE_MS): TimeTrust {
+        val nowElapsed = SystemClock.elapsedRealtime()
+        val gps = liveFixes.lastOrNull { it.row.provider.startsWith("gps") }
+        val ageMs = if (gps != null) nowElapsed - gps.elapsedMs else Long.MAX_VALUE
+        val integ = integrity()
+        val gate = GnssTimeTrustGate.evaluate(
+            permissionGranted = permission != Permission.NONE,
+            gpsSwitchEnabled = providerEnabled,
+            provider = gps?.row?.provider,
+            ageMs = ageMs,
+            accuracyM = gps?.row?.accuracyM ?: Double.NaN,
+            satellitesUsed = satellitesUsed,
+            integrityLevel = integ.level,
+            utcMs = gps?.row?.utcMillis ?: 0L,
+            maxAgeMs = maxAgeMs,
+        )
+        if (!gate.trusted || gps == null) return TimeTrust(false, gate.reason)
+        return TimeTrust(
+            trusted = true,
+            reason = "可信",
+            sample = TimeSample(
+                utcMs = gps.row.utcMillis,
+                elapsedRealtimeMs = gps.elapsedMs,
+                ageSec = ageMs / 1000.0,
+                satellitesUsed = satellitesUsed,
+                accuracyM = gps.row.accuracyM,
+            ),
+        )
     }
 
     /** 实时定位（只含本次会话），用于写 gnss.csv。 */

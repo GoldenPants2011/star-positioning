@@ -4,6 +4,7 @@ package com.dsh.starpos.ui
 
 import android.content.Context
 import android.os.BatteryManager
+import android.os.SystemClock
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
@@ -19,7 +20,10 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Surface
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -37,6 +41,7 @@ import com.dsh.starpos.R
 import com.dsh.starpos.android.AccelBiasStore
 import com.dsh.starpos.android.AndroidTimeSource
 import com.dsh.starpos.android.FieldSessionController
+import com.dsh.starpos.android.GnssRecorder
 import com.dsh.starpos.android.SharedPreferencesStore
 import com.dsh.starpos.core.ClockMonitor
 import kotlinx.coroutines.launch
@@ -46,7 +51,13 @@ import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.withContext
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
 import kotlin.math.sqrt
 import kotlin.math.abs
 
@@ -56,6 +67,20 @@ private enum class HomePanel(val title: String, val glyph: String) {
     USAGE("使用说明", "☰"),
     STATUS("状态聚合", "●"),
     ABOUT("关于", "ⓘ"),
+}
+
+private fun utcFormat(): SimpleDateFormat = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).apply {
+    isLenient = false
+    timeZone = TimeZone.getTimeZone("UTC")
+}
+
+private fun formatUtcMillis(ms: Long): String = utcFormat().format(Date(ms))
+
+/** 手动对时输入：UTC YYYY-MM-DD HH:mm:ss；仅接受 2020..2100 范围内有效时间。 */
+private fun parseUtcMillis(text: String): Long? {
+    val ms = runCatching { utcFormat().parse(text.trim())?.time }.getOrNull() ?: return null
+    if (ms < 1_577_836_800_000L || ms > 4_102_444_800_000L) return null
+    return ms
 }
 
 /**
@@ -76,6 +101,8 @@ fun HomeScreen(onOpenCapture: () -> Unit = {}, onOpenSessions: () -> Unit = {}) 
     var syncing by remember { mutableStateOf(false) }
     var syncMsg by remember { mutableStateOf<String?>(null) }
     var autoSyncTried by remember { mutableStateOf(false) }
+    val gnssTimeRecorder = remember { GnssRecorder(context) }
+    var gnssTimeTrust by remember { mutableStateOf(GnssRecorder.TimeTrust(false, "尚未检测（打开状态聚合后实时检测）")) }
 
     val doSync: () -> Unit = {
         if (!syncing) {
@@ -95,6 +122,66 @@ fun HomeScreen(onOpenCapture: () -> Unit = {}, onOpenSessions: () -> Unit = {}) 
                 }
                 syncing = false
             }
+        }
+    }
+
+    // GNSS 可信对时的实际写入：只有通过安全闸的 sample 才能进入；依据单调时钟外推当前真实 UTC。
+    fun applyGnssTimeTrust(trust: GnssRecorder.TimeTrust, automatic: Boolean): Boolean {
+        val sample = trust.sample ?: return false
+        if (!trust.trusted) return false
+        val nowElapsed = SystemClock.elapsedRealtime()
+        val trueUtcNow = sample.utcMs + (nowElapsed - sample.elapsedRealtimeMs)
+        val offset = trueUtcNow - System.currentTimeMillis()
+        val base = 100.0 + sample.ageSec.coerceIn(0.0, 30.0) * 20.0
+        clockMonitor.recordSync(offset, source = "gnss", baseUncertaintyMs = base)
+        clock = clockMonitor.status()
+        syncMsg = "GNSS可信${if (automatic) "自动" else "手动"}对时成功：GPS ${sample.satellitesUsed}颗 · 偏差 ${offset} ms · 基础不确定度 ±${base.toInt()} ms"
+        return true
+    }
+
+    val doGnssSync: () -> Unit = {
+        val trust = runCatching { gnssTimeRecorder.trustedTimeSample() }.getOrElse {
+            GnssRecorder.TimeTrust(false, "读取GPS时间异常：${it.message}")
+        }
+        gnssTimeTrust = trust
+        if (!trust.trusted || trust.sample == null) {
+            syncMsg = "GNSS对时被安全闸拒绝：${trust.reason}"
+        } else {
+            applyGnssTimeTrust(trust, automatic = false)
+        }
+    }
+
+    val doManualSync: (Long) -> Unit = { targetMs ->
+        val offset = targetMs - System.currentTimeMillis()
+        clockMonitor.recordSync(offset, source = "manual", baseUncertaintyMs = 750.0)
+        clock = clockMonitor.status()
+        syncMsg = "手动对时成功：UTC ${formatUtcMillis(targetMs)}（用户确认；基础不确定度 ±750 ms）"
+    }
+
+    val statusActive = expanded == HomePanel.STATUS
+    DisposableEffect(statusActive) {
+        if (statusActive) {
+            runCatching { gnssTimeRecorder.start() }
+            gnssTimeTrust = runCatching { gnssTimeRecorder.trustedTimeSample() }
+                .getOrElse { GnssRecorder.TimeTrust(false, "读取GPS时间异常：${it.message}") }
+        }
+        onDispose { if (statusActive) runCatching { gnssTimeRecorder.stop() } }
+    }
+    LaunchedEffect(statusActive) {
+        if (!statusActive) return@LaunchedEffect
+        var autoGnssTried = false
+        while (isActive) {
+            val trust = withContext(Dispatchers.IO) { runCatching { gnssTimeRecorder.trustedTimeSample() }.getOrNull() }
+                ?: GnssRecorder.TimeTrust(false, "读取GPS时间异常")
+            gnssTimeTrust = trust
+            val st = clockMonitor.status()
+            if (!autoGnssTried && trust.trusted && trust.sample != null && st.stale &&
+                prefs.getBoolean("auto_gnss_time", true)
+            ) {
+                autoGnssTried = true
+                applyGnssTimeTrust(trust, automatic = true)
+            }
+            delay(1000)
         }
     }
 
@@ -222,6 +309,10 @@ fun HomeScreen(onOpenCapture: () -> Unit = {}, onOpenSessions: () -> Unit = {}) 
                                         syncMsg = syncMsg,
                                         syncing = syncing,
                                         onSync = doSync,
+                                        gnssTimeTrust = gnssTimeTrust,
+                                        gnssAutoEnabled = prefs.getBoolean("auto_gnss_time", true),
+                                        onGnssSync = doGnssSync,
+                                        onManualSync = doManualSync,
                                         imuLive = imuLive,
                                         batteryPct = batteryPercent(context),
                                         onRefresh = {
@@ -516,7 +607,7 @@ private fun PrincipleContent() {
                 color = AppDim, fontSize = 11.sp, lineHeight = 17.sp,
             )
             Text(
-                "入口与保存：入口在「设置 → IMU 标定」，使用独立全屏页面，不启动相机（避免相机预览发热、抖动、耗电和误触发）；" +
+                "入口与保存：入口在「采集 → 标定 → ① IMU 零偏标定」，进入后是独立全屏弹窗；打开时自动暂停并释放相机预览（相机不亮，关闭后恢复，避免预览发热、抖动、耗电和误触发）；" +
                     "结果与已存零偏差值、等效倾斜并列显示；只有点击“保存并生效”才覆盖旧标定，保存成功后按钮锁定为“已保存”，需重新开始或新增姿态后才可再次保存。",
                 color = AppDim, fontSize = 11.sp, lineHeight = 17.sp,
             )
@@ -541,6 +632,58 @@ private fun PrincipleContent() {
             )
             Text(
                 "在校准场景（外参/零偏/垂直修正）里，GNSS 真值还作为拟合目标：用多帧已知位置反求外参/天顶修正。",
+                color = AppDim, fontSize = 11.sp, lineHeight = 17.sp,
+            )
+        }
+        ContentSection("天顶误差示意（赤经 / 赤纬 / 天顶）") {
+            Text(
+                "画的是什么（0.9.135，星空图像叠底版，类似 docs/diagnostics/20261222-star-points 的 annotated-grid）：每张示意图取一个真实星光帧，" +
+                    "以该帧原始星空亮度图（对比度拉伸/γ）为底，叠加由星图姿态 R_tod 投影到像面的 TOD 赤经/赤纬网格（青线 RA、绿线 Dec）；" +
+                    "模型估计天顶 = 重力（IMU→外参→星垂修正后的 upCam 相机系方向）直接用该帧相机内参投到像面（橙色十字），" +
+                    "GNSS 真天顶 = 本会话实时可信定位的 RA=GAST+经度、Dec=纬度方向经 R_tod^T 转到相机系后的投影（青色十字）。" +
+                    "黄圈+编号是最亮的5颗匹配星，和右侧逐星数据一一对应。",
+                color = AppText.copy(alpha = 0.88f), fontSize = 11.sp, lineHeight = 17.sp,
+            )
+            Text(
+                "误差矢量放大区：在星空图右下角的小窗内。GNSS 可用时原点=真天顶，箭头=估计−真在像面上的偏移方向（小误差也按固定长度放大显示，确保看得见）；" +
+                    "窗内同时给出 Δθ（天顶误差角，角秒）、E/N 东/北切平面分量（角秒）与像面 dx/dy（像素）。它是放大的误差矢量示意，不是按像素1:1画出的真实偏移。",
+                color = AppDim, fontSize = 11.sp, lineHeight = 17.sp,
+            )
+            Text(
+                "GNSS 不可用时怎么办：没有本次会话的实时可信 GNSS 定位时，不伪造真天顶、不画真天顶十字/绝对误差。星空底图、RA/Dec 网格、估计天顶和匹配星仍照常绘制；" +
+                    "放大窗原点改为本包估计天顶的均值、只画相对离散（警告色并标“非真误差”），右侧数值也改为相对离散（相对″）。CSV 的 mode=relative_dispersion_only，error_* 留空；" +
+                    "仅 1 帧时相对离散恒为 0；若相对离散 >30′ 会额外警告，通常说明旧包/低匹配/当前标定不适用，不是真实误差。",
+                color = AppWarn.copy(alpha = 0.9f), fontSize = 11.sp, lineHeight = 17.sp,
+            )
+            Text(
+                "布局与数据：普通页显示 1080×900 示意图：左侧 704×528 实际星野（4:3）+ RA/Dec 网格 + 真/估计天顶/匹配星 + 右下放大窗；" +
+                    "右侧为该帧简化数据（估计−真天顶/相对离散、E/N、星图匹配数/RMS、重力σ、位置差、UTC，以及最亮5颗匹配星的 HR/星等/残差/像面位置/星表赤经赤纬）。" +
+                    "每个示意图只画一帧；多帧/多包用上一帧/下一帧翻页。底部说明 GNSS 状态、共同时刻归算、跳过的帧和网格投影口径。使用当前 active 外参/星垂/星表，不改标定。",
+                color = AppDim, fontSize = 11.sp, lineHeight = 17.sp,
+            )
+            Text(
+                "全屏与旋转（0.9.136 引入，0.9.137 改进）：点图或右上「全屏」进入沉浸全屏（隐藏系统状态栏/导航栏/页面控件）：竖屏全屏版式 1080×2400，星野 1056×792 占满宽度；" +
+                    "横屏全屏版式 2400×1080：星野放大到 1280×960 占左侧全高（约53%宽），右侧真值/姿态数据面板用更小字号/更紧缩进（逻辑332×528放大1.35×=448×713），说明列收窄到278px，最右空出竖栏放全屏控制按钮（不遮星图/数据）。\n" +
+                    "系统未锁定方向（系统“自动旋转”开启，ACCELEROMETER_ROTATION=1）：进入全屏后 Activity 的方向约束改为 UNSPECIFIED，随手机方向自动适配竖/横全屏版式，图内标题、数据、说明、放大窗文字全部按屏幕方向正向排版；不显示手动旋转按钮。\n" +
+                    "系统锁定方向（自动旋转关闭）：窗口保持竖屏，全屏内显示「旋转画面 90°」/「继续旋转 90°」按钮（持续可用，可连续旋转）：每次点按 rotationSteps+1（mod 4），把整个全屏查看层（星野图+所有 Canvas 文字+放大窗+悬浮按钮）顺时针再转90°，可 0°→90°→180°→270°→0° 无限循环。0°/180°用自然竖版层（FULL_PORTRAIT，宽×高，180°倒置）；90°/270°用自然横版层（FULL_LANDSCAPE，高×宽，旋转90/270°后填入竖屏窗口），物理横持手机即可正向阅读；没有“恢复竖屏”终止态，只有持续“继续旋转 90°”直到循环回0°。退出全屏恢复 App 其他页面的竖屏锁定。",
+                color = AppText.copy(alpha = 0.88f), fontSize = 11.sp, lineHeight = 17.sp,
+            )
+            Text(
+                "星对矢量天顶（0.9.137，紫菱形）：除真天顶(GNSS，青十字)与估计天顶(IMU模型，橙十字)外，新增星对矢量法天顶：对每帧匹配星，用两星向量构造候选姿态、按夹角残差门限过滤并做点乘支持度共识，取最佳候选的旋转 R_pair；再换成 R_pair_tod=icrsToTod·R_pair，把 GNSS 真天顶 TOD 方向转到相机系 upPair = R_pair_tod^T · upTruthTod。它表示“仅靠星对矢量共识求出的姿态，会把已知真天顶方向放到画面哪里”，用于对照 Wahba 星图姿态（真天顶）与 IMU/外参/星垂模型（估计天顶）。右侧数据列 `星对矢量天顶 Δ…″ · 支持数/总数`，Δ=星对天顶与 Wahba 星图真天顶的夹角（通常远小于模型天顶误差）；紫菱形同时画在星图和右下放大窗，CSV 追加 pair_support/pair_total/pair_zenith_diff_arcsec/pair_zenith_available。仅 GNSS 真值可用时计算/显示；无 GNSS 时不伪造星对天顶（需真天顶方向作为输入）。",
+                color = AppText.copy(alpha = 0.88f), fontSize = 11.sp, lineHeight = 17.sp,
+            )
+            Text(
+                "网格平滑（0.9.136修复）：赤经/赤纬线不再用固定粗步长折线；每条线按逻辑像面弦长/中点偏离自适应细分（高曲率边缘自动加密），" +
+                    "接近相机平面/镜头后方的点不参与投影避免坐标发散；低空折射改为在 0° 高度以下平滑钳制（不再在 Bennett 公式分支跳变），线帽/连接为圆角。" +
+                    "这样靠近画面边缘的 RA/Dec 曲线也保持连续平滑，不出现波浪/折线。",
+                color = AppDim, fontSize = 11.sp, lineHeight = 17.sp,
+            )
+            Text(
+                "状态与导出：入口在会话页「天顶图」，可多选最多 12 个采集包（星光包才有天顶；其他包会提示无可用帧），上一包/下一包切换；“导出 PNG（当前帧）”保存当前星空叠底示意图，" +
+                    "“导出 CSV（当前包）”保存全部可用帧的数值（估计/真赤经赤纬、误差 E/N/大小、相对离散 E/N/大小、星 RMS、匹配数、重力σ等；逐星明细不在CSV中，右侧只展示最亮5颗）。" +
+                    "全屏时导出的 PNG 是当前全屏版式（竖屏1080×2400或横屏2400×1080）；手动横置时导出未旋转的自然横版。" +
+                    "多帧天顶比较时数值先按 GAST 差绕赤轴归算到首帧时刻的 TOD 参考；网格仍按各帧拍摄时刻的 R_tod 投影到本帧像面。" +
+                    "为避免多包 OOM，只缓存最近 3 张示意图（Bitmap LRU）和最近 4 个包的分析结果；切换回已缓存示意图立即显示，超出的重新渲染。",
                 color = AppDim, fontSize = 11.sp, lineHeight = 17.sp,
             )
         }
@@ -632,18 +775,31 @@ private fun UsageContent() {
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
         ContentSection("首次使用") {
             UsageStep("1", "授予相机/定位/传感器权限（采集页会提示）。")
-            UsageStep("2", "校准时间：Wi-Fi/NTP 正常时自动；随后在首页状态里确认\"时钟\"为绿色。")
-            UsageStep("3", "IMU 零偏标定：设置 → IMU 标定 →「IMU 加速度计零偏标定（任意姿态拟合）」。全屏独立页面，标定时不启用相机；每个姿态静置约 12 s，至少 6 个、建议 8–12 个不同朝向，无需凑六面或水平桌面。")
+            UsageStep("2", "校准时间：Wi-Fi/NTP 正常时自动；也可在状态聚合用「GNSS对时」（须通过可信安全闸）或「手动对时」（输入UTC确认），随后确认“时钟”为绿色。")
+            UsageStep("3", "IMU 零偏标定：采集 → 标定 → ①「IMU 零偏标定（任意姿态拟合）」。进入后是全屏弹窗，打开时自动暂停相机预览（相机不亮，关闭后恢复）；每个姿态静置约 12 s，至少 6 个、建议 8–12 个不同朝向，无需凑六面或水平桌面。")
             UsageStep("4", "外参标定：夜间星空，三脚架，手动 8 帧（每帧换角度、停稳再拍）。")
         }
         ContentSection("IMU 零偏标定（任意姿态拟合）怎么用") {
-            UsageStep("入口", "设置 → IMU 标定 →「IMU 加速度计零偏标定（任意姿态拟合）」。这是独立全屏页面，不组合采集页、不打开相机预览（相机不会亮、不耗电发热）；不需要去采集页，也不需要天空。")
+            UsageStep("入口", "采集 → 标定 → ①「IMU 零偏标定（任意姿态拟合）」。进入后是独立全屏弹窗；打开时自动暂停并释放相机预览（相机不会亮、不耗电发热），关闭后恢复采集页预览；不需要天空。")
             UsageStep("准备", "先把手机静置/预热到工作温度；可斜靠、侧放、垫书或放在小夹具上，只要每个姿态稳定、不碰按键镜头即可；桌面不必水平，也不必凑齐六个正对方向。避免边充电边标定。")
             UsageStep("采集", "点“采集第 1 个姿态” → 6 s 摆好放稳 → 自动静止采集 12 s；每次换一个明显不同的朝向。至少采 6 个，建议 8–12 个（最多 12 个），尽量覆盖屏幕朝上/朝下、左右侧、不同倾斜方向。")
             UsageStep("拒绝", "每个姿态的抖动 σ 会显示；若抖动 > 0.08 m/s²，该姿态不记录，请放稳重采。采集中不要碰手机或桌子；可垫防滑垫/软布，但不要让它滑动。")
             UsageStep("判读", "采满 6 个自动求解，之后每加采一个会更新结果。看四项：① 姿态方向覆盖警告（不应出现）；② 径向残差 RMS/最大残差，越小越好，通常应在几 mg 以内，出现大残差警告可能是晃动、温漂或三轴刻度/轴间非单位；③ g≈9.78–9.80 m/s²；④ 与已存零偏的 Δ 和等效倾斜变化。")
             UsageStep("保存", "只有点击“保存并生效”才覆盖旧标定；保存成功后按钮变为灰色的“已保存”，不能重复点，避免重复写入。想重新标定可点“重新开始”或新增姿态（会解除锁定）；不保存直接返回则旧值保持不变。")
             UsageStep("重标", "环境温度与标定时相差 >15 °C、手机摔过/检修、状态聚合里静止时倾角明显偏（约 >0.3°）、或拟合警告/残差明显变大时，重做一次（6–12 姿态约 2–4 分钟）。标定只影响加速度计零偏；3×3 刻度/轴间仍由 AccelMap 处理。")
+        }
+        ContentSection("星垂修正工具怎么用（0.9.138）") {
+            UsageStep("入口", "采集 → 标定 → ④ 星垂修正 →「打开星垂工具」。也可导入 star-vertical.json；当前已存星垂显示在弹窗顶部（来源指纹需与 active 外参匹配）。")
+            UsageStep("选择范围", "「星垂包范围（最近 N 个星光包）」可选最近20/50/100/200（独立一行并缩进）；选择后会按所选范围重新扫描星光包（默认只选最新一个包，只选主摄cam0的星光包）。切换范围只刷新列表，不会自动开始评估。")
+            UsageStep("列表", "数据来源列表在独立滚动区内滚动，顶部说明/范围与底部按钮、进度条固定不动；可逐包勾选或「全选/全不选」。已勾选数量显示在「数据来源（已选/总数）」。")
+            UsageStep("开始评估", "点「开始评估」仅运行评估/拟合：显示当前星垂误差、候选星垂及误差、星图天顶 RMS、逐包定位中位、安全闸原因与「动作：仅评估（未写入）…」；不会写 star-vertical.json，旧值/备份不动。评估处理中进度条固定在底部按钮上方。")
+            UsageStep("写入", "「自动评估并写入」会评估并在满足安全闸（≥8帧、≥2会话、RMS≤1°、优于当前、定位误差不退化等）时自动写入；「强制写入」会弹出确认，绕过统计安全闸（仍拒绝>15°病态解），旧文件备份为 .bak。三按钮职责分离，不点写入就不会改标定。")
+        }
+        ContentSection("星空外参评估怎么用（0.9.138）") {
+            UsageStep("入口", "采集 → 标定 → ②b「星空外参：评估」→「打开外参包评估列表」。列表只显示 ext- 前缀或 manifest/capture 备注含 EXTRINSIC 的采集包；扫描时跳过已知非外参前缀(star/sun/moon/cal)，旧 ext 包也会出现（先过滤再取最近80个，不再被排名截掉）。")
+            UsageStep("勾选", "每个包前有复选框，点击整行只切换勾选，不再点一下就自动评估；默认选第一个包，可多选或点「全选/全不选」；列表独立滚动，顶部消息/底部按钮固定。")
+            UsageStep("开始评估", "点底部「开始评估」才对所有已勾选的包逐个运行 ExtrinsicEstimator：每个包显示「评估结果（未写入）：角度° · 帧对数 · 与当前映射差°」或「评估未通过：原因」/异常；处理中进度条固定在按钮上方。不写入 active/profile，不改标定。")
+            UsageStep("识别验证", "0.9.138 构造了一个当前版本格式的 ext 实例（8帧、0.2s、EXTRINSIC_CALIBRATION，由旧ext改写元数据，仅识别测试、非真实采集）：真机列表可识别，评估得到 6.276° · 5帧对 · 与当前映射差6.71°（未写入）。旧 20261221 ext 也被识别，但当前算法按曝光门限拒绝旧的1s长曝光（预期行为，不修旧格式）；临时构造实例测试后已删除，不用于标定。")
         }
         ContentSection("诊断日志怎么用") {
             UsageStep("入口", "设置 → 诊断 →「浏览诊断日志」查看最近 2000 行（磁盘历史 + 当前会话合并），「分享诊断日志」导出文本文件；采集页底部也有日志入口。")
@@ -656,6 +812,18 @@ private fun UsageContent() {
             UsageStep("点阵", "用同一张点阵板，四角/边缘贴平固定，放 0.5–1.5m；每帧换角度/位置、停稳按「拍一帧」，固定 60ms/ISO800。纸张未完全展平会限制外参精度，先按实验数据看。")
             UsageStep("注意", "非星空方法只标外参，不替代星垂；外参一旦变化，旧星垂会失效，需要用星光包重拟星垂。")
         }
+        ContentSection("对准辅助怎么用（0.9.139）") {
+            UsageStep("折叠", "对准辅助标签默认展开；点标签行（左侧稍大的▼/▶图标，18sp）即可折叠/展开，折叠后只留标签。")
+            UsageStep("GPS关闭/不可用", "实时检测系统GPS开关与GPS定位（每0.5s检测状态变化）：关闭或没有新鲜可信GPS定位时，不显示方位参考，改为给出候选天体的「相互角距」（只由赤经/赤纬/时间计算，不依赖位置；同时给理论同框/视场提示）。网络定位、过期GPS、卫星/完整性不达标不算可用。")
+            UsageStep("GPS开启且可用", "系统GPS开启并有新鲜GPS实时定位时，信息自动切换为「方位参考」：磁罗盘方位/真方位、俯仰、罗盘精度、各天体高度/方位，同时保留相互角距/同框参考。磁罗盘仅粗对准，误差5–15°。")
+        }
+        ContentSection("对时怎么用（0.9.139）") {
+            UsageStep("NTP", "状态聚合右上「NTP校时」手动SNTP；设置→高级可开关自动NTP（时钟陈旧且网络可用时自动对时一次）与NTP服务器选择。NTP基础不确定度仍按5ms计。")
+            UsageStep("GNSS可信自动对时", "打开状态聚合时实时检测GPS时间可信度；若时钟陈旧且设置「GNSS可信自动对时」开启、GPS通过安全闸，则自动用GNSS UTC对时（通过单调时钟外推到当前时刻），基础不确定度按龄期约±100–400ms计。网络定位/旧位置/过期/弱信号/干扰/跳变一律不自动对时。")
+            UsageStep("GNSS对时按钮", "状态聚合的「GNSS对时」可手动触发一次；只有显示“可信：GPS n颗…”时才可点。不可信时按钮禁用并显示「不可信安全闸：原因」，不会用不可信GNSS写时钟。状态页同时显示GNSS对时的可信状态与安全闸规则。")
+            UsageStep("手动对时", "点「手动对时」→ 输入准确UTC时间（YYYY-MM-DD HH:mm:ss，UTC不是本地时间；默认填当前系统墙钟UTC）→「确认手动对时」。只保存App的UTC偏移（用于采集时间戳/解算/对时状态），不修改系统时间；手动确认无外部可信源，基础不确定度按±750ms计，输入格式/年份非法会拒绝。手动对时不依赖GNSS，即使GNSS不可信也可由用户明确确认。")
+            UsageStep("安全闸", "GNSS时间可信必须同时满足：定位权限已授、系统GPS开关开启、来源为实时gps定位（非network/非last-known）、定位龄期≤15s、精度≤50m、参与定位卫星≥4、GNSS完整性level=OK、UTC≥2020-01-01。任一不满足只显示原因并拒绝GNSS自动/一键对时。")
+        }
         ContentSection("现场采集（通用）") {
             UsageStep("1", "把手机固定：三脚架/靠墙/放地上，长曝光时绝对不能手持。")
             UsageStep("2", "打开采集页 → 预检：相机、GNSS、IMU 都正常再开始。")
@@ -664,7 +832,7 @@ private fun UsageContent() {
             UsageStep("5", "参数先不用动：每个模式有推荐曝光/ISO/帧数；不够亮再手动加曝光。")
             UsageStep("6", "按快门：自动模式等它拍完；手动标定模式按「拍一帧」换角度继续。")
             UsageStep("7", "看逐帧质量：匹配数不足/晃动/过曝的帧会被标出，必要时重拍。")
-            UsageStep("8", "保存后到「会话」页：可以分享/导出 ZIP，交给我离线分析。")
+            UsageStep("8", "保存后到「会话」页：顶部有并列的类型筛选图标（★星光/☀太阳/☾月亮/⚙外参/▦标定/○旧版，可多重勾选、默认全选，点「全选」恢复），取消勾选即只显示剩余类型；可以分享/导出 ZIP，交给我离线分析。")
         }
         ContentSection("找星预览怎么用") {
             UsageStep("1", "采集页下滑到「采集参数与预览」→ 预览模式选「找星」；镜头对准天空，等 1–2 秒增强画面出来。")
@@ -692,12 +860,24 @@ private fun UsageContent() {
             UsageStep("Q", "校准时定位误差大：先确认外参/零偏已标定、时钟已同步、GNSS 真值可信；单帧误差大正常，用多组/多地点复核。")
         }
         ContentSection("结果页怎么用") {
-            UsageStep("1", "会话页右上「结果页」→ 勾选采集包；同地点、同一设备/标定是前提，镜头不一致会默认拒绝。")
+            UsageStep("1", "会话页右上「结果页」→ 先用采集包卡片里的类型图标筛选（★星光/☀太阳/☾月亮/⚙外参/▦标定/○旧版，可多选，默认全选，右上「全选」恢复；筛选不影响已勾选）→ 勾选采集包；同地点、同一设备/标定是前提，镜头不一致会默认拒绝。")
             UsageStep("2", "只勾 1 个包 →「单包解算」（按钮变蓝）；勾 ≥2 个同地点包 →「联合解算」。")
             UsageStep("3", "有 GNSS 真值才显示误差与 T 级；无真值只显示 1σ/95% 椭圆，并标「未验证」。")
             UsageStep("4", "误差图：中心估计、叉为真值、点为剔除单包复核；比例尺随范围自适应；参考原点可切解算点/真值。")
             UsageStep("5", "系统偏差迁移：用有真值的参考包估 δv，勾选同地点/同设备/同天体后应用；异常参考包可取消勾选。")
             UsageStep("6", "结果可「复制结果」或「导出结果 JSON」；水镜包会显示「水镜采集（诊断项）」，当前只用直射像高度。")
+        }
+        ContentSection("天顶误差示意图怎么用") {
+            UsageStep("入口", "会话页右上 →「天顶图」。打开后默认选最近的星包并自动分析；点「选择数据包」可多选（最多 12 个，星光包才有效），分析用当前 active 外参/星垂/星表，不改任何标定。")
+            UsageStep("选包/帧", "「‹ 上一包 / 下一包 ›」切换当前包；每个示意图只画一个真实星光帧，同一包有多帧时用图下方「‹ 上一帧 / 下一帧 ›」翻页（不含内部叠加帧）。非星光包或姿势/匹配不足时画出“无可用星光帧”并提示原因/跳过帧数。")
+            UsageStep("全屏", "点示意图本身或右上角「全屏」（或图下「全屏查看（大星野）」）进入沉浸全屏：隐藏系统栏/页面控件。竖版 1080×2400：星野 1056×792 占满宽度、下方放大逐帧数据，顶部「退出全屏/旋转」+底部「上一帧/下一帧/导出 PNG/CSV」。横版 2400×1080：星野放大为 1280×960 占左侧全高；右侧紧凑数据面板（逻辑332×528放大1.35×=448×713，字体/缩进更小）+收窄说明列；全屏控制集中到最右竖栏（不再用顶部/底部浮条遮星图），顶部标题保留。硬件返回键先退出全屏。")
+            UsageStep("旋转", "系统允许自动旋转（设置里“自动旋转屏幕”开启）时：全屏内不显示旋转按钮，随手机方向自动从竖版切到横版或切回，图内所有文字/数据/说明/放大窗按新方向正向排版。系统锁定方向（自动旋转关闭）时：全屏内显示「旋转画面 90°」，点按后按钮变「继续旋转 90°」且仍可无限点按：每次把整张自然全屏层（星野图+所有文字+放大窗+按钮）再顺时针转 90°，0→90→180→270→0 循环；90/270°用横版自然层（横持手机阅读），180°用竖版自然层倒置（倒持手机阅读）。退出全屏后 App 恢复竖屏锁定；系统自动旋转开关在设置里改变时会即时生效。")
+            UsageStep("读图", "像 annotated-grid 一样以该帧真实星空为底（亮度拉伸）：青线=TOD 赤经网格、绿线=赤纬网格（标签 RA xxhxxm / Dec ±xx°），由星图姿态 R_tod 投到本帧像面（含折射改正）；橙色十字=估计天顶（模型：IMU→外参→星垂），青色十字=GNSS真天顶（可用时），紫色菱形=星对矢量天顶（星对夹角候选共识+Wahba 姿态×GNSS真顶；需 GNSS 真值），若天顶在画外会显示文字提示；黄色圆圈编号=最亮5颗匹配星。三种天顶标签在图上自动避让不重叠。")
+            UsageStep("放大窗", "星空图右下角半透明小窗=天顶误差矢量（放大）：GNSS 可用时原点=真天顶，箭头=估计−真在像面的偏移（方向不变，小误差也放大到可见长度），并列出 Δθ″、E/N″、像面 dx/dy px 与紫色“星对−真”差；紫菱形为星对矢量天顶（与真/模型同比例）。它是夸大示意，实际数字以标注/CSV为准。")
+            UsageStep("右侧数据", "右侧是该帧的简化数据：帧号、GNSS/无GNSS徽标、估计−真天顶(或相对离散)、E/N、星图匹配数/RMS、重力σ、本帧位置差、星对矢量天顶 Δ(与Wahba真顶差)与支持数/总数、UTC；下方逐星列最亮5颗匹配星：HR/星等/单星残差/像面px/星表α δ（不是全部星；完整帧数值在CSV中）。")
+            UsageStep("无GNSS", "状态胶囊显示“GNSS 不可用 · 无真值”：仍画星空底图、RA/Dec 网格、估计天顶十字和匹配星；不画真天顶十字/真误差，也不计算/显示星对矢量天顶（紫菱形，需 GNSS 真天顶方向；右侧显示“无（需GNSS真值）”）。放大窗原点=本包估计天顶均值，仅画相对离散（警告色并标注“非真误差”），右侧数值也改为相对″，CSV mode=relative_dispersion_only 且 error_* 留空、pair_* 为0/空。相对离散>30′会警告，常见于旧包/低匹配/当前标定不适用。")
+            UsageStep("导出/缓存", "普通页「导出 PNG」保存当前标准图 1080×900；全屏里「导出 PNG」保存当前自然全屏版式（竖屏 1080×2400 或横屏 2400×1080；旋转状态导出未旋转的自然版式）。「导出 CSV（当前包）」保存当前包所有可用帧数值（RA/Dec、误差 E/N/大小、相对离散 E/N/大小、星 RMS、匹配数、重力σ，以及 pair_support/pair_total/pair_zenith_diff_arcsec/pair_zenith_available 星对矢量天顶数据）。想导别的帧先翻帧/切包再导。示意图缓存最近 3 张（Bitmap LRU，缓存键含版式）+最近 4 个包分析结果，其余按需重新计算。")
+            UsageStep("限制", "普通页固定 1080×900，全屏按竖/横版式铺满屏幕；星空底图只取当前帧原始亮度（旧包/移走的包读不到底图时会提示但仍画网格）。数值比较时多帧先按 GAST 差归算到首帧时刻 TOD 参考；网格按各帧自身拍摄时刻 R_tod 投影。图中投影/赤经赤纬/天顶均使用当前 active 星表/外参/星垂，不改标定；大包首次分析和首次读底图需数秒。")
         }
         ContentSection("跨终端解算与延迟对时（飞机模式）") {
             UsageStep("1", "新采集包在 session.json 写入 calibration 快照：采集时外参、星垂、IMU 零偏/map、内参和星表标签；原始帧/IMU/GNSS 不改。")
@@ -743,7 +923,7 @@ private fun UsageContent() {
         }
         ContentSection("什么时候需要重新标定") {
             UsageStep("外参", "手机摔过/拆修/换相机模组、或换机后：重做外参。判据：固定场景、真值可信时，星光单历元误差突然从几十 km 跳到 >150 km，且零偏/时钟都正常。")
-            UsageStep("零偏", "环境温度与标定时相差 >15 °C、或状态聚合里静止时倾角显示偏 >0.3°：到设置 → IMU 标定重做任意姿态零偏（6–12 姿态约 2–4 分钟，全屏且不启用相机）。")
+            UsageStep("零偏", "环境温度与标定时相差 >15 °C、或状态聚合里静止时倾角显示偏 >0.3°：到采集→标定重做任意姿态零偏（6–12 姿态约 2–4 分钟，全屏弹窗且打开期间相机暂停）。")
             UsageStep("内参", "相机模组维修/更换、对焦异常、或内参来源不是 calibration：重做点阵内参（12 帧，0.5~1.5 m）。")
             UsageStep("星表", "星表/星历是代码/资产，不需要现场标定；只有换星表资产（如 Gaia J2016.0）时才更新。")
             UsageStep("垂直", "仅星光垂直修正目前是临时标定（同地点 23 帧）；在不同地点验证通过前，不建议按它下强结论。")
@@ -778,12 +958,19 @@ private fun StatusContent(
     syncMsg: String?,
     syncing: Boolean,
     onSync: () -> Unit,
+    gnssTimeTrust: GnssRecorder.TimeTrust,
+    gnssAutoEnabled: Boolean,
+    onGnssSync: () -> Unit,
+    onManualSync: (Long) -> Unit,
     imuLive: ImuLive?,
     batteryPct: Int,
     onRefresh: () -> Unit,
     onOpenCapture: () -> Unit,
     onOpenSessions: () -> Unit,
 ) {
+    var showManualSync by remember { mutableStateOf(false) }
+    var manualUtc by remember { mutableStateOf("") }
+    var manualErr by remember { mutableStateOf<String?>(null) }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
         Row(
             Modifier.fillMaxWidth().padding(vertical = 8.dp),
@@ -793,7 +980,7 @@ private fun StatusContent(
             Text("系统状态", color = AppText, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
             Row {
                 Text(
-                    if (syncing) "对时中…" else "校时",
+                    if (syncing) "NTP对时中…" else "NTP校时",
                     color = AppAccent,
                     fontSize = 12.sp,
                     modifier = Modifier.clickable(enabled = !syncing) { onSync() }.padding(8.dp),
@@ -841,7 +1028,7 @@ private fun StatusContent(
                         ),
                     ),
                 )
-            } ?: "未标定（设置 → IMU 标定）",
+            } ?: "未标定（采集 → 标定 → IMU 零偏标定）",
             AccelBiasStore.load(context)?.calibrated == true,
         )
         StatusRow(
@@ -857,6 +1044,37 @@ private fun StatusContent(
         if (syncMsg != null) {
             Text(syncMsg, color = if (syncMsg.contains("成功")) AppOk else AppWarn, fontSize = 10.sp)
         }
+        val gt = gnssTimeTrust
+        val gnssTimeText = if (gt.trusted && gt.sample != null) {
+            "可信：GPS %d颗 · 龄期%.1fs · ±%.0fm；可自动/一键GNSS对时".format(
+                gt.sample.satellitesUsed, gt.sample.ageSec, gt.sample.accuracyM,
+            )
+        } else {
+            "不可信安全闸：${gt.reason}"
+        }
+        StatusRow("GNSS对时", gnssTimeText, gt.trusted)
+        Text(
+            if (gnssAutoEnabled) "GNSS可信自动对时：开（状态聚合打开时，若时钟陈旧且GPS通过安全闸则自动用GNSS UTC对时；不满足安全闸一律拒绝）"
+            else "GNSS可信自动对时：关（可在 设置→高级 开启；安全闸仍生效）",
+            color = if (gnssAutoEnabled) AppDim else AppWarn, fontSize = 9.sp, lineHeight = 13.sp,
+            modifier = Modifier.padding(vertical = 2.dp),
+        )
+        Row(
+            Modifier.fillMaxWidth().padding(vertical = 2.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            SmallAction("GNSS对时", { onGnssSync() }, enabled = gt.trusted)
+            SmallAction("手动对时", {
+                manualUtc = formatUtcMillis(System.currentTimeMillis())
+                manualErr = null
+                showManualSync = true
+            })
+        }
+        Text(
+            "不可信安全闸：须已授权、系统GPS开启、gps来源实时定位且≤15s、精度≤50m、卫星≥4、GNSS完整性OK；网络/旧位置/弱信号/跳变不用于GNSS对时。手动对时由用户明确确认UTC，不依赖GNSS。",
+            color = AppDim, fontSize = 9.sp, lineHeight = 13.sp, modifier = Modifier.padding(bottom = 4.dp),
+        )
         StatusRow("电量", "$batteryPct%", batteryPct > 20)
         StatusRow("可用存储", formatBytes(context.getExternalFilesDir(null)?.usableSpace ?: 0), true)
         StatusRow("版本", "${BuildConfig.VERSION_NAME}（versionCode ${BuildConfig.VERSION_CODE}）", true)
@@ -866,6 +1084,44 @@ private fun StatusContent(
             SmallAction("看会话", onOpenSessions)
         }
         Spacer(Modifier.height(24.dp))
+    }
+    if (showManualSync) {
+        AlertDialog(
+            onDismissRequest = { showManualSync = false },
+            title = { Text("手动对时（UTC）") },
+            text = {
+                Column {
+                    Text(
+                        "只保存本 App 的 UTC 偏移（用于采集时间戳/解算/对时状态），不修改系统时间。请填写准确的 UTC 时间（YYYY-MM-DD HH:mm:ss）；手动确认没有外部可信源，基础不确定度按 ±750 ms 计。",
+                        color = AppDim, fontSize = 11.sp, lineHeight = 16.sp,
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedTextField(
+                        value = manualUtc,
+                        onValueChange = { manualUtc = it; manualErr = null },
+                        singleLine = true,
+                        label = { Text("UTC 时间（例 2026-12-24 05:30:00）", fontSize = 11.sp) },
+                    )
+                    manualErr?.let { Text(it, color = AppWarn, fontSize = 11.sp, modifier = Modifier.padding(top = 4.dp)) }
+                    Text(
+                        "当前：$clockText；手动输入时请核对日期/时区（必须是 UTC，不是本地时间）。",
+                        color = AppDim, fontSize = 10.sp, modifier = Modifier.padding(top = 6.dp),
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val target = parseUtcMillis(manualUtc)
+                    if (target == null) {
+                        manualErr = "格式错误：应为 UTC YYYY-MM-DD HH:mm:ss（2020–2100）"
+                    } else {
+                        onManualSync(target)
+                        showManualSync = false
+                    }
+                }) { Text("确认手动对时", color = AppAccent) }
+            },
+            dismissButton = { TextButton(onClick = { showManualSync = false }) { Text("取消") } },
+        )
     }
 }
 
@@ -883,14 +1139,14 @@ private fun StatusRow(label: String, value: String, ok: Boolean?) {
 }
 
 @Composable
-private fun SmallAction(text: String, onClick: () -> Unit) {
+private fun SmallAction(text: String, onClick: () -> Unit, enabled: Boolean = true) {
     Box(
         Modifier.clip(RoundedCornerShape(10.dp))
-            .background(AppAccent.copy(alpha = 0.14f))
-            .clickable { onClick() }
+            .background(AppAccent.copy(alpha = if (enabled) 0.14f else 0.05f))
+            .clickable(enabled = enabled) { onClick() }
             .padding(horizontal = 14.dp, vertical = 8.dp),
     ) {
-        Text(text, color = AppAccent, fontSize = 12.sp)
+        Text(text, color = if (enabled) AppAccent else AppDim, fontSize = 12.sp)
     }
 }
 

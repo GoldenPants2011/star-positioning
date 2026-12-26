@@ -78,8 +78,8 @@ object StarVerticalTool {
     fun starPackages(context: Context, limit: Int = 20): List<File> {
         val root = File(context.getExternalFilesDir(null) ?: context.filesDir, "sessions")
         val files = root.listFiles { f -> f.isFile && f.name.endsWith(".zip") } ?: return emptyList()
-        // 先按时间取最近一批再解 manifest，避免扫描 100+ 旧包时卡住 UI。
-        val recent = files.sortedByDescending { it.lastModified() }.take(40)
+        // 先按时间取最近一批再解 manifest；默认至少看最近40个，范围选100/200时按所选范围扫描（后台IO，UI显示扫描中）。
+        val recent = files.sortedByDescending { it.lastModified() }.take(limit.coerceAtLeast(40))
         return recent.filter { f ->
             when {
                 f.name.startsWith("star-") -> true
@@ -358,10 +358,23 @@ object StarVerticalTool {
      *  - 仅当 Fit.safe 时自动写入；
      *  - force=true 时绕过统计安全闸（仍拒绝 >15° 的病态解）。
      */
+    /** 仅评估/拟合并给出安全闸/逐包结果，不写入任何文件。 */
+    fun evaluateOnly(
+        context: Context,
+        packages: List<File>,
+    ): AutoResult = assess(context, packages, force = false, allowWrite = false)
+
     fun autoEvaluateAndWrite(
         context: Context,
         packages: List<File>,
         force: Boolean = false,
+    ): AutoResult = assess(context, packages, force, allowWrite = true)
+
+    private fun assess(
+        context: Context,
+        packages: List<File>,
+        force: Boolean,
+        allowWrite: Boolean,
     ): AutoResult {
         val current = DeviceParams.starVertical(context) ?: StarVertical.DEFAULT
         val eval = evaluate(context, packages, current)
@@ -390,10 +403,12 @@ object StarVerticalTool {
         }
         val positionReasons = positionReasons(eval, candidateEval, perPackage)
         val allReasons = fit.reasons + positionReasons
-        val canWrite = (fit.safe && positionReasons.isEmpty()) || force
+        val canWrite = allowWrite && ((fit.safe && positionReasons.isEmpty()) || force)
         val wrote = canWrite && write(context, fit.vertical)
         val reasons = if (allReasons.isEmpty()) "通过" else allReasons.joinToString("；")
-        val action = when {
+        val action = if (!allowWrite) {
+            if (fit.safe && positionReasons.isEmpty()) "仅评估（未写入）；满足安全闸，可点「自动评估并写入」" else "仅评估（未写入）；未通过安全闸"
+        } else when {
             wrote && force -> "手动强制写入"
             wrote -> "自动写入（通过安全闸）"
             fit.safe && !wrote -> "通过安全闸但写入失败"

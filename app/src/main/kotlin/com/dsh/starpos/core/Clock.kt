@@ -50,6 +50,8 @@ class ClockStatus(
     val utcOffsetMs: Long = 0L,
     /** 该 offset 的不确定度（毫秒）。 */
     val utcOffsetUncertaintyMs: Double = 0.0,
+    /** 最近一次对时来源：ntp / gnss / manual；旧记录或从未对时为 null。 */
+    val lastSyncSource: String? = null,
 )
 
 class ClockMonitor(
@@ -61,20 +63,32 @@ class ClockMonitor(
         private const val K_SYNC_ELAPSED = "clock.sync.elapsed"
         private const val K_SYNC_OFFSET = "clock.sync.offsetMs"
         private const val K_LAST_SYNC_UTC = "clock.lastSyncUtcMs"
+        private const val K_SYNC_SOURCE_CODE = "clock.sync.sourceCode"
+        private const val K_SYNC_BASE_UNCERTAINTY_MS = "clock.sync.baseUncertaintyMs"
         /** 阈值（FR-06）。 */
         const val OFFLINE_STALE_HOURS = 168.0    // 7 天
         const val UNCERTAINTY_STALE_MS = 1000.0  // 1 s
         const val EPHEMERIS_STALE_DAYS = 30.0
     }
 
-    /** 记录一次成功的对时：offsetMs = 真实 UTC − 系统墙钟。 */
-    fun recordSync(offsetMs: Long) {
+    /**
+     * 记录一次成功的对时：offsetMs = 真实 UTC − 系统墙钟。
+     * source: ntp（默认，基础不确定度5ms）/ gnss（可信GPS UTC，基础不确定度按龄期估算）/ manual（用户手动确认，基础不确定度较大）。
+     */
+    fun recordSync(offsetMs: Long, source: String = "ntp", baseUncertaintyMs: Double = 5.0) {
         val wall = time.wallClockMs()
         val elapsed = time.elapsedRealtimeMs()
         store.putLong(K_SYNC_WALL, wall)
         store.putLong(K_SYNC_ELAPSED, elapsed)
         store.putLong(K_SYNC_OFFSET, offsetMs)
         store.putLong(K_LAST_SYNC_UTC, wall + offsetMs)
+        val code = when (source.lowercase()) {
+            "gnss" -> 2L
+            "manual" -> 3L
+            else -> 1L
+        }
+        store.putLong(K_SYNC_SOURCE_CODE, code)
+        store.putDouble(K_SYNC_BASE_UNCERTAINTY_MS, baseUncertaintyMs.coerceAtLeast(0.0))
     }
 
     fun status(ephemerisAgeDays: Double = 0.0): ClockStatus {
@@ -87,6 +101,12 @@ class ClockMonitor(
         val lastSyncUtc = store.getLong(K_LAST_SYNC_UTC)
         val autoTime = time.autoTimeEnabled()
         val network = time.networkAvailable()
+        val lastSyncSource = when (store.getLong(K_SYNC_SOURCE_CODE)) {
+            1L -> "ntp"
+            2L -> "gnss"
+            3L -> "manual"
+            else -> null
+        }
 
         if (lastSyncWall == null || lastSyncElapsed == null) {
             // 从未对时：只能依赖系统自动时间
@@ -102,6 +122,7 @@ class ClockMonitor(
                 warnings = warnings,
                 utcOffsetMs = 0L,
                 utcOffsetUncertaintyMs = uncertainty,
+                lastSyncSource = null,
             )
         }
 
@@ -116,7 +137,7 @@ class ClockMonitor(
         if (!autoTime) warnings.add("AUTO_TIME_DISABLED")
 
         // 不确定度：对时残差 + 漂移（按 30 ppm 保守估计）+ 无网络时的额外项
-        val baseUncertainty = 5.0
+        val baseUncertainty = (store.getDouble(K_SYNC_BASE_UNCERTAINTY_MS) ?: 5.0).coerceAtLeast(0.0)
         val driftPpm = 30.0
         val driftMs = (elapsedDelta / 1000.0) * driftPpm / 1000.0
         val networkBonus = if (network) 0.0 else 50.0
@@ -139,6 +160,7 @@ class ClockMonitor(
             warnings = warnings,
             utcOffsetMs = offsetAtNow,
             utcOffsetUncertaintyMs = uncertainty,
+            lastSyncSource = lastSyncSource,
         )
     }
 

@@ -6,8 +6,8 @@ plugins {
 }
 
 // 版本号集中在这里：既进 APK 元数据，也进产物文件名
-val appVersionCode = 186
-val appVersionName = "0.9.134-M2"
+val appVersionCode = 192
+val appVersionName = "0.9.140-M2"
 
 android {
   namespace = "com.dsh.starpos"
@@ -171,12 +171,6 @@ dependencies {
   testImplementation(libs.junit)
   testImplementation(libs.commons.math3)
 }
-
-
-
-
-
-
 
 
 

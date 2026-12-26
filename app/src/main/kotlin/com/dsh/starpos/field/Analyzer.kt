@@ -5,6 +5,7 @@ package com.dsh.starpos.field
 import com.dsh.starpos.astro.EphemerisProvider
 
 import com.dsh.starpos.astro.DeviceFrame
+import com.dsh.starpos.astro.CameraIntrinsics
 import com.dsh.starpos.astro.ErrorEllipse
 import com.dsh.starpos.astro.FrameAnalyzer
 import com.dsh.starpos.astro.GeoFix
@@ -13,12 +14,30 @@ import com.dsh.starpos.astro.GravityEstimator
 import com.dsh.starpos.astro.PlateSolver
 import com.dsh.starpos.astro.PositionSolver
 import com.dsh.starpos.astro.Precession
+import com.dsh.starpos.astro.Refraction
+import com.dsh.starpos.astro.StarPairGeometry
 import com.dsh.starpos.astro.SkyContext
+import com.dsh.starpos.astro.V
+import com.dsh.starpos.astro.apply
 import com.dsh.starpos.astro.mul
+import com.dsh.starpos.astro.transpose
 import com.dsh.starpos.astro.SkyIndex
 import com.dsh.starpos.astro.StarCatalog
 import java.io.File
 import kotlin.math.*
+
+/** 星图匹配成功的一颗恒星：像面位置、星表位置、残差；用于天顶图底图叠加/右侧数据。 */
+class MatchedStarPoint(
+    val x: Double,
+    val y: Double,
+    val flux: Double,
+    val peak: Double,
+    val mag: Double,
+    val hr: Int,
+    val catalogRaRad: Double,
+    val catalogDecRad: Double,
+    val residualArcsec: Double,
+)
 
 class FrameAnalysis(
     val index: Int,
@@ -34,6 +53,26 @@ class FrameAnalysis(
     val imuSamples: Int,
     val fix: GeoFix?,
     val ellipse: ErrorEllipse?,
+    /** 星光姿态 + 重力/外参/星垂得到的估计天顶（TOD 单位向量）；无有效星光解/重力时为 null。 */
+    val zenithTod: DoubleArray? = null,
+    /** 星图姿态 camera→TOD（位置解算使用的 R_tod；用于把 RA/Dec 网格投到像面）。 */
+    val rotationTod: Array<DoubleArray>? = null,
+    /** 修正后的模型重力/天顶方向（相机系 upForPos，已含外参+星垂）。 */
+    val upModelCam: DoubleArray? = null,
+    /** 参与星图匹配的星（按亮度 flux 降序）；用于叠加与逐星数据。 */
+    val matchedStars: List<MatchedStarPoint> = emptyList(),
+    /** 该帧实际使用的相机内参（源图像素坐标宽度/高度与 camera.width/height 对应）。 */
+    val camera: CameraIntrinsics? = null,
+    /**
+     * 星对矢量天顶（0.9.137）：用星对夹角候选共识 + Wahba 得到 R_pair_tod，
+     * 再把 GNSS 真天顶方向转到相机系（R_pair_tod^T × upTruthTod）；需要实时可信 GNSS 真值，否则为 null。
+     * 它衡量星对矢量姿态（非 IMU/外参/星垂模型）给出的“真天顶应落在哪里”，与 Wahba 真天顶的差见 pairZenithDiffArcsec。
+     */
+    val upPairCam: DoubleArray? = null,
+    val pairSupport: Int = 0,
+    val pairTotal: Int = 0,
+    /** 星对矢量天顶与 Wahba 星图真天顶的夹角（角秒）；无真值/无星对解时 null。 */
+    val pairZenithDiffArcsec: Double? = null,
     /** 与 GNSS 真值的地面距离（km），无真值时 null。 */
     val truthErrorKm: Double?,
     val reason: String?,
@@ -96,6 +135,8 @@ object FieldAnalyzer {
         accelMapOverride: DoubleArray? = null,
         /** 星解 R 是否需要 ICRS→TOD 变换（真实数据 true；合成数据自洽约定可关）。 */
         applyPrecession: Boolean = true,
+        /** 是否额外计算星对矢量天顶（仅天顶图需要；其他分析流程不增加开销）。 */
+        includeStarPairZenith: Boolean = false,
     ): SessionAnalysis {
         val manifest = reader.manifest
         val intrinsics = manifest.intrinsics ?: estimateIntrinsics(manifest.camera)
@@ -173,14 +214,16 @@ object FieldAnalyzer {
                 thresholdSigma = REAL_THRESHOLD_SIGMA, medianPrefilter = false,
             )
             var usedSigma = REAL_THRESHOLD_SIGMA
+            val candidates0 = starCandidates(detection.detections)
             var plate = runCatching {
                 solver.solve(
-                    starCandidates(detection.detections),
+                    candidates0,
                     maxImageStars = starParams.maxImageStars(camera),
                     matchToleranceDeg = starParams.matchToleranceDeg(camera),
                     upCam = if (gravity.valid) gravity.upCam else null,
                 )
             }.getOrNull()
+            var plateCandidates: List<com.dsh.starpos.astro.Detection> = if (plate != null) candidates0 else emptyList()
             val fallbackSigmas = if (starParams.isWide(camera)) doubleArrayOf(5.5, 4.0, 5.0, 9.0)
             else doubleArrayOf(5.5, 4.0, 9.0)
             for (fallback in fallbackSigmas) {
@@ -189,9 +232,10 @@ object FieldAnalyzer {
                     loaded.luminance, loaded.width, loaded.height,
                     thresholdSigma = fallback, medianPrefilter = false,
                 )
+                val candidates2 = starCandidates(d2.detections)
                 val p2 = runCatching {
                     solver.solve(
-                        starCandidates(d2.detections),
+                        candidates2,
                         maxImageStars = starParams.maxImageStars(camera),
                         matchToleranceDeg = starParams.matchToleranceDeg(camera),
                         upCam = if (gravity.valid) gravity.upCam else null,
@@ -201,11 +245,19 @@ object FieldAnalyzer {
                     detection = d2
                     plate = p2
                     usedSigma = fallback
+                    plateCandidates = candidates2
                 }
             }
 
             var fix: GeoFix? = null
             var ellipse: ErrorEllipse? = null
+            var zenithTod: DoubleArray? = null
+            var rotTodUsed: Array<DoubleArray>? = null
+            var upModelUsed: DoubleArray? = null
+            var upPairUsed: DoubleArray? = null
+            var pairSupportUsed = 0
+            var pairTotalUsed = 0
+            var pairDiffUsed: Double? = null
             var reason: String? = null
             val warnings = ArrayList<String>()
             if (usedSigma != REAL_THRESHOLD_SIGMA) {
@@ -243,11 +295,54 @@ object FieldAnalyzer {
                 fix = pos.fix
                 ellipse = pos.ellipse
                 warnings.addAll(pos.warnings)
+                zenithTod = V.unit(apply(rotTod, upForPos))
+                rotTodUsed = rotTod
+                upModelUsed = upForPos
+                if (includeStarPairZenith && truth != null) {
+                    val idToIndex = HashMap<Int, Int>()
+                    index.ids.forEachIndexed { idx, id -> idToIndex[id] = idx }
+                    val camList = ArrayList<DoubleArray>()
+                    val skyList = ArrayList<DoubleArray>()
+                    for (m in plate.matches) {
+                        val det = plateCandidates.getOrNull(m.detectionIndex) ?: continue
+                        val idx = idToIndex[m.catalogIndex] ?: continue
+                        camList.add(Refraction.trueDirection(camera.unproject(det.x, det.y), gravity.upCam))
+                        skyList.add(index.vectorOf(idx))
+                    }
+                    if (camList.size >= 2) {
+                        val pairSol = runCatching {
+                            StarPairGeometry.consensus(camList, skyList, toleranceArcsec = 600.0)
+                        }.getOrNull()
+                        if (pairSol != null) {
+                            val pairRtod = if (applyPrecession) mul(Precession.icrsToTod(context.jdTt), pairSol.rotation) else pairSol.rotation
+                            val upTruthTod = V.fromRaDec(
+                                context.gast + Math.toRadians(truth.lon), Math.toRadians(truth.lat),
+                            )
+                            val upPair = V.unit(apply(transpose(pairRtod), upTruthTod))
+                            val upWahbaTruth = V.unit(apply(transpose(rotTod), upTruthTod))
+                            val cosv = V.dot(upPair, upWahbaTruth).coerceIn(-1.0, 1.0)
+                            upPairUsed = upPair
+                            pairSupportUsed = pairSol.support
+                            pairTotalUsed = pairSol.total
+                            pairDiffUsed = Math.toDegrees(acos(cosv)) * 3600.0
+                        }
+                    }
+                }
             }
 
             val truthErrorKm = if (fix != null && truth != null && truth.lat != 0.0) {
                 haversineKm(fix.latDeg, fix.lonDeg, truth.lat, truth.lon)
             } else null
+            val matchedStarList = if (plate != null) {
+                plate.matches.mapNotNull { m ->
+                    val det = plateCandidates.getOrNull(m.detectionIndex) ?: return@mapNotNull null
+                    val star = runCatching { catalog.star(m.catalogIndex) }.getOrNull() ?: return@mapNotNull null
+                    MatchedStarPoint(
+                        det.x, det.y, det.flux, det.peak, star.mag, star.hr,
+                        star.raRad, star.decRad, m.residualArcsec,
+                    )
+                }.sortedByDescending { it.flux }
+            } else emptyList()
 
             val ms = (System.nanoTime() - t0) / 1_000_000
             frames.add(
@@ -265,6 +360,15 @@ object FieldAnalyzer {
                     imuSamples = gravity.samples,
                     fix = fix,
                     ellipse = ellipse,
+                    zenithTod = zenithTod,
+                    rotationTod = rotTodUsed,
+                    upModelCam = upModelUsed,
+                    matchedStars = matchedStarList,
+                    camera = camera,
+                    upPairCam = upPairUsed,
+                    pairSupport = pairSupportUsed,
+                    pairTotal = pairTotalUsed,
+                    pairZenithDiffArcsec = pairDiffUsed,
                     truthErrorKm = truthErrorKm,
                     reason = reason,
                     warnings = warnings,
@@ -434,10 +538,15 @@ object FieldAnalyzer {
                 val altTrue = altApp - com.dsh.starpos.astro.Moon.refractionRad(altApp)
                 val gast = SkyContext.at(meta.utcMs).gast
                 val truthRow = truth ?: continue
-                val expAlt = com.dsh.starpos.astro.Moon.altitudeRad(
-                    com.dsh.starpos.astro.Moon.Site(Math.toRadians(truthRow.lat), Math.toRadians(truthRow.lon)),
-                    sun, meta.utcMs, gast,
+                // 2026-12-25 与日月视位置口径统一：期望高度用站心视位置（光行时/椭球视差/周年光行差）
+                // 的 TOD 几何高度；观测已先去折射，模型不能再加视差/折射（旧 altitudeRad 会重复）。
+                val sunTopo = runCatching {
+                    com.dsh.starpos.astro.EphemerisProvider.sunApparentTopocentric(meta.utcMs, truthRow.lat, truthRow.lon)
+                }.getOrNull() ?: sun
+                val sunSite = com.dsh.starpos.astro.Moon.Site(
+                    Math.toRadians(truthRow.lat), Math.toRadians(truthRow.lon),
                 )
+                val expAlt = com.dsh.starpos.astro.Moon.geometricAltitudeRad(sunSite, sunTopo, gast)
                 if (Math.toDegrees(expAlt) < 0.5) continue   // 太阳在地平线以下：不可能是太阳
                 val rd = Math.toDegrees(altTrue - expAlt)
                 // 合理性检查：真太阳的高度残差不会超过 10°（否则是月亮/灯/误检）
@@ -529,10 +638,15 @@ object FieldAnalyzer {
                 moonFrames++
                 val gast = SkyContext.at(meta.utcMs).gast
                 val expAlt = if (truth != null) {
-                    com.dsh.starpos.astro.Moon.altitudeRad(
-                        com.dsh.starpos.astro.Moon.Site(Math.toRadians(truth.lat), Math.toRadians(truth.lon)),
-                        ephem, meta.utcMs, gast,
+                    // 与太阳分支统一：期望高度用站心视位置（已含视差/光行时/光行差）的几何高度；
+                    // 观测已去折射，模型不再叠 altitudeRad 的简化视差+折射。
+                    val moonSite = com.dsh.starpos.astro.Moon.Site(
+                        Math.toRadians(truth.lat), Math.toRadians(truth.lon),
                     )
+                    val moonTopo = runCatching {
+                        com.dsh.starpos.astro.EphemerisProvider.moonApparentTopocentric(meta.utcMs, truth.lat, truth.lon)
+                    }.getOrNull() ?: ephem
+                    com.dsh.starpos.astro.Moon.geometricAltitudeRad(moonSite, moonTopo, gast)
                 } else Double.NaN
                 val rd = Math.toDegrees(altTrue - expAlt)
                 if (!rd.isNaN()) residDeg.add(rd)
@@ -1088,10 +1202,3 @@ object FieldAnalyzer {
         out.writeText(JsonText.write(map), Charsets.UTF_8)
     }
 }
-
-
-
-
-
-
-

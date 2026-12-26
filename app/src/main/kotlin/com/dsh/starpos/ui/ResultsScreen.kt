@@ -107,6 +107,7 @@ fun ResultsScreen(onBack: () -> Unit, onOpenSessions: () -> Unit, backEnabled: B
     var timeBusy by remember { mutableStateOf(false) }
     var timeMsg by remember { mutableStateOf("") }
     var pendingExportJson by remember { mutableStateOf<String?>(null) }
+    var selectedKinds by remember { mutableStateOf(PACKAGE_TYPE_KEYS) }
     // 默认使用当前 active profile；仅跨终端/历史数据复核时打开包内 calibration 快照
     var useSnapshotCalibration by remember { mutableStateOf(false) }
     val exportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
@@ -440,6 +441,7 @@ fun ResultsScreen(onBack: () -> Unit, onOpenSessions: () -> Unit, backEnabled: B
             }
     }
 
+    val filteredPkgs = remember(pkgs, selectedKinds) { pkgs.filter { it.kind in selectedKinds } }
     Column(Modifier.fillMaxSize().statusBarsPadding().background(AppBg)) {
             Row(
                 Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
@@ -504,19 +506,30 @@ fun ResultsScreen(onBack: () -> Unit, onOpenSessions: () -> Unit, backEnabled: B
             Card(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 6.dp), colors = CardDefaults.cardColors(containerColor = AppCard)) {
                 Column(Modifier.padding(12.dp)) {
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        Text("采集包（新包带 sun-/moon- 前缀）", color = AppText, fontSize = 12.sp, modifier = Modifier.weight(1f))
+                        Text("采集包（筛选 ${filteredPkgs.size}/${pkgs.size}）", color = AppText, fontSize = 12.sp, modifier = Modifier.weight(1f))
                         Text(
                             "刷新",
                             color = AppAccent, fontSize = 10.sp,
                             modifier = Modifier.clickable { refreshPackages() }.padding(horizontal = 6.dp, vertical = 4.dp),
                         )
                         Text(
-                            if (showAllPacks) "收起" else "展开全部（${pkgs.size}）",
+                            if (showAllPacks) "收起" else "展开全部（${filteredPkgs.size}）",
                             color = AppAccent, fontSize = 10.sp,
                             modifier = Modifier.clickable { showAllPacks = !showAllPacks }.padding(6.dp),
                         )
                     }
-                    val shown = pkgs.take(if (showAllPacks) 120 else 8)
+                    PackageTypeFilterRow(
+                        selected = selectedKinds,
+                        onToggle = { k -> selectedKinds = if (k in selectedKinds) selectedKinds - k else selectedKinds + k },
+                        onSelectAll = { selectedKinds = PACKAGE_TYPE_KEYS },
+                        modifier = Modifier.fillMaxWidth().padding(top = 2.dp, bottom = 4.dp),
+                    )
+                    if (selectedKinds.isEmpty()) {
+                        Text("请至少勾选一种数据包类型（点「全选」可恢复全部）", color = AppWarn, fontSize = 10.sp, modifier = Modifier.padding(vertical = 6.dp))
+                    } else if (filteredPkgs.isEmpty()) {
+                        Text("当前类型筛选下没有采集包；勾选其它类型或点「全选」", color = AppDim, fontSize = 10.sp, modifier = Modifier.padding(vertical = 6.dp))
+                    }
+                    val shown = filteredPkgs.take(if (showAllPacks) 120 else 8)
                     shown.forEach { p ->
                         val checked = p.file.name in selected
                         Row(Modifier.fillMaxWidth().clickable {

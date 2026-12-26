@@ -41,6 +41,7 @@ import androidx.compose.ui.graphics.nativeCanvas
 import android.content.Intent
 import androidx.core.content.FileProvider
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
 import com.dsh.starpos.BuildConfig
 import java.io.File
 import com.dsh.starpos.android.AndroidTimeSource
@@ -94,6 +95,7 @@ fun FieldScreen(
     var showSunConfirm by remember { mutableStateOf(false) }
     var showCaptureConfirm by remember { mutableStateOf(false) }
     var showDiagLog by remember { mutableStateOf(false) }
+    var showBiasCal by remember { mutableStateOf(false) }
     var hdrEnabled by remember { mutableStateOf(prefs.getBoolean("hdr", false)) }
     var openSheet by remember { mutableStateOf<String?>(null) }
     val presets = remember { ExposurePresets.load(context) }
@@ -107,6 +109,7 @@ fun FieldScreen(
     var showCameraInv by remember { mutableStateOf(false) }
     var mirrorAssist by remember { mutableStateOf(prefs.getBoolean("mirror_assist", false)) }
     var mirrorHeight by remember { mutableStateOf(prefs.getFloat("mirror_height", 0.4f)) }
+    var aimAssistExpanded by remember { mutableStateOf(true) }  // 对准辅助默认展开，可点击标签折叠/展开
     var controlsLoaded by remember { mutableStateOf(false) }
     // ---- 星垂修正：导入 / 自评估 / 拟合 ----
     var showStarVertical by remember { mutableStateOf(false) }
@@ -124,6 +127,7 @@ fun FieldScreen(
     var extEvalFiles by remember { mutableStateOf<List<File>>(emptyList()) }
     var extEvalMsg by remember { mutableStateOf("") }
     var extEvalBusy by remember { mutableStateOf(false) }
+    var extEvalSelected by remember { mutableStateOf<Set<String>>(emptySet()) }
 
     suspend fun runStarVerticalAuto(force: Boolean, packages: List<File>) {
         if (packages.isEmpty()) {
@@ -150,6 +154,60 @@ fun FieldScreen(
         svBusy = false
     }
 
+    /** 仅评估/拟合当前选择并显示安全闸/逐包结果；不写入 star-vertical.json。 */
+    suspend fun runStarVerticalEvaluate(packages: List<File>) {
+        if (packages.isEmpty()) {
+            svEval = "没有选中的数据包"
+            return
+        }
+        svBusy = true
+        svMsg = ""
+        svEval = "正在评估星垂（仅评估，不写入）…"
+        val res = withContext(Dispatchers.IO) {
+            runCatching { StarVerticalTool.evaluateOnly(context, packages) }.getOrNull()
+        }
+        if (res == null) {
+            svEval = "星垂评估失败：无法读取数据包或拟合异常"
+            svBusy = false
+            return
+        }
+        svFit = res.fit
+        svEval = res.text
+        svBusy = false
+    }
+
+    /** 星野外参评估：仅评估所选 ext 包并汇总显示，不写入 active/profile。 */
+    suspend fun runExtrinsicEval(files: List<File>) {
+        if (files.isEmpty()) {
+            extEvalMsg = "请先勾选要评估的外参采集包"
+            return
+        }
+        extEvalBusy = true
+        extEvalMsg = "正在评估已选 ${files.size} 个外参采集包…"
+        val msg = withContext(Dispatchers.IO) {
+            files.joinToString("\n\n") { f ->
+                runCatching {
+                    com.dsh.starpos.field.BundleReader.open(f).use { rd ->
+                        com.dsh.starpos.field.ExtrinsicEstimator.estimate(
+                            rd, com.dsh.starpos.android.CatalogHolder.catalog(context),
+                        )
+                    }
+                }.fold({ est ->
+                    if (est.config == null) "${f.name}\n评估未通过：${est.message}"
+                    else {
+                        val cur = ExtrinsicConfig.load(context)
+                        val diff = est.config.maxMappingDiffDeg(cur)
+                        "${f.name}\n评估结果（未写入）：%.3f° · %d帧对 · 与当前映射差 %.2f°\n%s".format(
+                            est.config.angleDeg, est.pairsUsed, diff, est.message,
+                        )
+                    }
+                }, { "${f.name}\n评估异常：${it.message}" })
+            }
+        }
+        extEvalMsg = msg
+        extEvalBusy = false
+    }
+
     LaunchedEffect(showStarVertical, svRange) {
         if (showStarVertical) {
             svLoading = true
@@ -157,22 +215,24 @@ fun FieldScreen(
             svPackages = list
             svSelected = list.take(1).map { it.name }.toSet()  // 默认只选最新包，避免一开评估就扫全部
             svFit = null
-            svEval = ""
+            svMsg = ""
+            svEval = "已载入 ${list.size} 个星光包；请调整勾选/范围后点「开始评估」。"
             svLoading = false
-            // 打开工具即自动评估（默认最新一个包）；多包需用户勾选后点“自动评估并写入”。
-            if (list.isNotEmpty()) {
-                runStarVerticalAuto(false, list.take(1))
-            }
+            // 打开工具/切换范围只刷新列表，不自动开始评估；由用户点「开始评估」。
         }
     }
     LaunchedEffect(showExtEval) {
         if (showExtEval) {
+            extEvalMsg = "正在扫描 ext-/EXTRINSIC 外参采集包…"
             extEvalFiles = withContext(Dispatchers.IO) {
                 val root = File(context.getExternalFilesDir(null) ?: context.filesDir, "sessions")
                 (root.listFiles { f -> f.isFile && f.name.endsWith(".zip") } ?: emptyArray())
-                    .sortedByDescending { it.lastModified() }.take(80)
+                    .sortedByDescending { it.lastModified() }
                     .filter { f ->
                         if (f.name.startsWith("ext-")) return@filter true
+                        // 已知类型的非外参前缀直接跳过，避免扫描200+旧月亮/星包时逐个解压 manifest 卡十几秒
+                        if (f.name.startsWith("star-") || f.name.startsWith("sun-") ||
+                            f.name.startsWith("moon-") || f.name.startsWith("cal-")) return@filter false
                         runCatching {
                             com.dsh.starpos.field.BundleReader.open(f).use { r ->
                                 val note = (r.manifest.note ?: "").uppercase()
@@ -180,8 +240,10 @@ fun FieldScreen(
                             }
                         }.getOrDefault(false)
                     }
+                    .take(80)
             }
-            extEvalMsg = "仅显示 ext-/EXTRINSIC 外参采集包；选择后评估，默认不覆盖 active。"
+            extEvalSelected = extEvalFiles.take(1).map { it.name }.toSet()
+            extEvalMsg = "仅显示 ext-/EXTRINSIC 外参采集包；勾选后点「开始评估」，默认不覆盖 active。"
         }
     }
     val svImportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -244,10 +306,12 @@ fun FieldScreen(
     }
 
     // 进入页面就开预览：之前只有点"开始采集"才开相机，且会话只建一次，界面里看不到画面
-    LaunchedEffect(textureView, permsGranted, controlsLoaded) {
+    LaunchedEffect(textureView, permsGranted, controlsLoaded, showBiasCal) {
         val tv = textureView ?: return@LaunchedEffect
         // 先恢复上次相机/模式参数，再开预览，避免先开默认相机再切回造成闪断。
-        if (permsGranted && controlsLoaded) controller.openPreview(tv)
+        if (permsGranted && controlsLoaded) {
+            if (showBiasCal) controller.pausePreview() else controller.openPreview(tv)
+        }
     }
 
     // 采集期间保持屏幕常亮：锁屏会让定位更新与相机预览被限流
@@ -524,28 +588,62 @@ fun FieldScreen(
         // 对准辅助：电子罗盘朝向/俯仰 + 多天体候选（省得肉眼找行星）
         Card(Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = FieldCardBg)) {
             Column(Modifier.padding(14.dp)) {
-                Text("对准辅助（磁罗盘 · 粗对准）", color = Color(0xFF8A93A6), fontSize = 12.sp)
-                val hdg = state.headingDeg
-                val hdgText = if (hdg.isNaN()) "方位 —"
-                    else "方位 %.0f°（真方位≈%.0f°）".format(hdg, (hdg - 5.5 + 360.0) % 360.0)
-                val pitch = state.cameraPitchDeg
-                val pitchText = if (pitch.isNaN()) "俯仰 —" else "俯仰 %+.0f°".format(pitch)
-                val acc = when (state.compassAccuracy) {
-                    3 -> "高"; 2 -> "中"; 1 -> "低"; else -> "未标定"
-                }
-                Text("$hdgText · $pitchText · 罗盘精度：$acc", color = Color(0xFFBFD0E8), fontSize = 12.sp)
-                if (state.aimNote.isNotBlank()) {
+                Row(
+                    Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp))
+                        .clickable { aimAssistExpanded = !aimAssistExpanded }
+                        .padding(vertical = 3.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
                     Text(
-                        state.aimNote,
-                        color = if (state.gnssReady) Color(0xFF7E889C) else Color(0xFFE8B45A),
-                        fontSize = 10.sp,
-                        modifier = Modifier.padding(top = 2.dp),
+                        if (aimAssistExpanded) "▼" else "▶",
+                        color = FieldAccent,
+                        fontSize = 18.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    Spacer(Modifier.width(7.dp))
+                    Text(
+                        "对准辅助（磁罗盘 · 粗对准）",
+                        color = Color(0xFF8A93A6),
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Spacer(Modifier.weight(1f))
+                    Text(
+                        if (aimAssistExpanded) "点击折叠" else "点击展开",
+                        color = Color(0xFF6E7B90),
+                        fontSize = 9.sp,
                     )
                 }
-                if (state.aimPairs.isNotEmpty()) {
-                    state.aimPairs.forEach { p -> Text("★ $p", color = FieldOk, fontSize = 12.sp) }
+                if (aimAssistExpanded) {
+                if (state.aimGpsAvailable) {
+                    val hdg = state.headingDeg
+                    val hdgText = if (hdg.isNaN()) "方位 —"
+                        else "方位 %.0f°（真方位≈%.0f°）".format(hdg, (hdg - 5.5 + 360.0) % 360.0)
+                    val pitch = state.cameraPitchDeg
+                    val pitchText = if (pitch.isNaN()) "俯仰 —" else "俯仰 %+.0f°".format(pitch)
+                    val acc = when (state.compassAccuracy) {
+                        3 -> "高"; 2 -> "中"; 1 -> "低"; else -> "未标定"
+                    }
+                    Text("方位参考（GPS已开启且可用）", color = FieldOk, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                    Text("$hdgText · $pitchText · 罗盘精度：$acc", color = Color(0xFFBFD0E8), fontSize = 12.sp)
+                    if (state.aimNote.isNotBlank()) {
+                        Text(state.aimNote, color = Color(0xFF7E889C), fontSize = 10.sp, modifier = Modifier.padding(top = 2.dp))
+                    }
+                    if (state.aimPairs.isNotEmpty()) {
+                        Text("相互角距 / 同框参考：", color = Color(0xFF9AA5B8), fontSize = 9.sp, modifier = Modifier.padding(top = 2.dp))
+                        state.aimPairs.forEach { p -> Text("★ $p", color = FieldOk, fontSize = 11.sp) }
+                    }
+                    state.aimBodies.forEach { b -> Text("· $b", color = Color(0xFF9AA5B8), fontSize = 11.sp) }
+                } else {
+                    Text("GPS已关闭 / 不可用 → 相互角距参考（不依赖位置）", color = FieldWarn, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                    if (state.aimNote.isNotBlank()) {
+                        Text(state.aimNote, color = Color(0xFFE8B45A), fontSize = 10.sp, modifier = Modifier.padding(top = 2.dp))
+                    }
+                    if (state.aimPairs.isNotEmpty()) {
+                        state.aimPairs.forEach { p -> Text("★ $p", color = FieldOk, fontSize = 12.sp) }
+                    }
+                    state.aimBodies.forEach { b -> Text("· $b", color = Color(0xFF9AA5B8), fontSize = 11.sp) }
                 }
-                state.aimBodies.forEach { b -> Text("· $b", color = Color(0xFF9AA5B8), fontSize = 11.sp) }
                 run {
                     val pitchDeg = state.cameraPitchDeg
                     val intr = state.intrinsics
@@ -607,6 +705,7 @@ fun FieldScreen(
                     "注：城市磁干扰可差 5–15°，真方位按磁差 −5.5° 估算；双天体同框时不需要水平基准。",
                     color = Color(0xFF7E889C), fontSize = 10.sp,
                 )
+                } // aimAssistExpanded
             }
         }
 
@@ -1094,6 +1193,10 @@ fun FieldScreen(
                         },
                     )
                 }
+                if (showBiasCal) {
+                    // 全屏弹窗；上面的 LaunchedEffect 会先 pausePreview() 释放相机，关闭后再恢复预览。
+                    BiasCalibrationDialog(onDismiss = { showBiasCal = false })
+                }
                 if (showDiagLog) {
                     androidx.compose.material3.AlertDialog(
                         onDismissRequest = { showDiagLog = false },
@@ -1123,42 +1226,74 @@ fun FieldScreen(
                         onDismissRequest = { if (!extEvalBusy) showExtEval = false },
                         title = { Text("星空外参评估 · 仅显示外参采集包") },
                         text = {
-                            Column(Modifier.heightIn(max = 560.dp).verticalScroll(rememberScrollState())) {
-                                Text(extEvalMsg, color = FieldAccent, fontSize = 11.sp, lineHeight = 15.sp)
-                                Spacer(Modifier.height(8.dp))
-                                if (extEvalFiles.isEmpty()) Text("没有 ext-/EXTRINSIC 外参采集包", color = FieldWarn, fontSize = 11.sp)
-                                extEvalFiles.forEach { f ->
-                                    Row(
-                                        Modifier.fillMaxWidth().clickable(enabled = !extEvalBusy) {
-                                            extEvalBusy = true
-                                            extEvalMsg = "正在评估 ${f.name} …"
-                                            svScope.launch {
-                                                val msg = withContext(Dispatchers.IO) {
-                                                    runCatching {
-                                                        com.dsh.starpos.field.BundleReader.open(f).use { rd ->
-                                                            com.dsh.starpos.field.ExtrinsicEstimator.estimate(
-                                                                rd, com.dsh.starpos.android.CatalogHolder.catalog(context),
-                                                            )
-                                                        }
-                                                    }.fold({ est ->
-                                                        if (est.config == null) "评估未通过：${est.message}"
-                                                        else {
-                                                            val cur = ExtrinsicConfig.load(context)
-                                                            val diff = est.config.maxMappingDiffDeg(cur)
-                                                            "评估结果（未写入）：%.3f° · %d帧对 · 与当前映射差 %.2f°\n%s".format(
-                                                                est.config.angleDeg, est.pairsUsed, diff, est.message,
-                                                            )
-                                                        }
-                                                    }, { "评估异常：${it.message}" })
-                                                }
-                                                extEvalMsg = msg
-                                                extEvalBusy = false
-                                            }
-                                        }.padding(vertical = 4.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
+                            Column(Modifier.fillMaxWidth().heightIn(min = 380.dp, max = 560.dp)) {
+                                // 结果/状态文本单独限高滚动
+                                Column(
+                                    Modifier.fillMaxWidth().heightIn(max = 160.dp).verticalScroll(rememberScrollState()),
+                                ) {
+                                    Text(extEvalMsg, color = FieldAccent, fontSize = 11.sp, lineHeight = 15.sp)
+                                }
+                                Spacer(Modifier.height(6.dp))
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text("已选 ${extEvalSelected.size}/${extEvalFiles.size}", color = FieldAccent, fontSize = 12.sp)
+                                    Spacer(Modifier.weight(1f))
+                                    TextButton(
+                                        enabled = !extEvalBusy && extEvalFiles.isNotEmpty(),
+                                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                                        onClick = {
+                                            extEvalSelected = if (extEvalSelected.size == extEvalFiles.size) emptySet() else extEvalFiles.map { it.name }.toSet()
+                                        },
                                     ) {
-                                        Text(f.name, color = Color(0xFFBFD0E8), fontSize = 11.sp, maxLines = 1)
+                                        Text(
+                                            if (extEvalSelected.size == extEvalFiles.size && extEvalFiles.isNotEmpty()) "全不选" else "全选",
+                                            color = FieldAccent, fontSize = 11.sp,
+                                        )
                                     }
+                                }
+                                // 外参包列表独立滚动；点击行只勾选/取消，不会立即评估
+                                Box(
+                                    Modifier.weight(1f, fill = false)
+                                        .fillMaxWidth()
+                                        .heightIn(min = 88.dp, max = 250.dp)
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(Color(0xFF0A101A)),
+                                ) {
+                                    if (extEvalFiles.isEmpty()) {
+                                        Text("没有 ext-/EXTRINSIC 外参采集包", color = FieldWarn, fontSize = 11.sp, modifier = Modifier.padding(10.dp))
+                                    } else {
+                                        Column(
+                                            Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 2.dp, vertical = 2.dp),
+                                        ) {
+                                            extEvalFiles.forEach { f ->
+                                                val checked = f.name in extEvalSelected
+                                                Row(
+                                                    Modifier.fillMaxWidth().clickable(enabled = !extEvalBusy) {
+                                                        extEvalSelected = if (checked) extEvalSelected - f.name else extEvalSelected + f.name
+                                                    }.padding(vertical = 2.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                ) {
+                                                    Checkbox(checked = checked, onCheckedChange = null)
+                                                    Text(f.name, color = Color(0xFFBFD0E8), fontSize = 11.sp, maxLines = 1)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                // 进度条/开始评估按钮固定在列表下方
+                                if (extEvalBusy) {
+                                    Spacer(Modifier.height(4.dp))
+                                    LinearProgressIndicator(Modifier.fillMaxWidth())
+                                }
+                                Spacer(Modifier.height(6.dp))
+                                Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
+                                    TextButton(
+                                        enabled = !extEvalBusy && extEvalSelected.isNotEmpty(),
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                        onClick = {
+                                            val selectedFiles = extEvalFiles.filter { it.name in extEvalSelected }
+                                            svScope.launch { runExtrinsicEval(selectedFiles) }
+                                        },
+                                    ) { Text("开始评估", color = FieldAccent, fontSize = 12.sp) }
                                 }
                             }
                         },
@@ -1172,7 +1307,7 @@ fun FieldScreen(
                         onDismissRequest = { if (!svBusy) showStarVertical = false },
                         title = { Text("星垂修正（导入 / 自评估 / 拟合）") },
                         text = {
-                            Column(Modifier.heightIn(max = 620.dp).verticalScroll(rememberScrollState())) {
+                            Column(Modifier.fillMaxWidth().heightIn(min = 400.dp, max = 610.dp)) {
                                 Text(
                                     "当前：%.2f° · %s".format(
                                         currentSv?.magnitudeDeg ?: 0.0,
@@ -1183,7 +1318,7 @@ fun FieldScreen(
                                 )
                                 Spacer(Modifier.height(6.dp))
                                 Text(
-                                    "打开即自动评估最新包；选择多个包后可「自动评估并写入」。" +
+                                    "选择范围/数据包后点「开始评估」（仅评估、不写入）；写入用「自动评估并写入」或「强制写入」。打开/切换范围不自动评估。" +
                                         "安全闸：≥8帧、≥2会话、RMS≤1°、优于当前、修正≤15°；" +
                                         "强制写入绕过统计门闸（仍需确认）。\n" +
                                         "调用验证：星垂只作用于星光逐帧/融合；日月、两体、水镜不使用。\n" +
@@ -1207,46 +1342,98 @@ fun FieldScreen(
                                         )
                                     }
                                 }
-                                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                    Text("星垂包范围：", color = Color(0xFF9AA5B8), fontSize = 10.sp)
-                                    listOf(20 to "最近20", 50 to "最近50", 100 to "最近100", 200 to "最近200").forEach { (n, label) ->
-                                        TextButton(enabled = !svBusy && svRange != n, onClick = { svRange = n; svSelected = emptySet() }) {
-                                            Text(label, color = if (svRange == n) FieldOk else FieldAccent, fontSize = 10.sp)
+                                Column(Modifier.fillMaxWidth().padding(start = 14.dp, top = 2.dp, bottom = 2.dp)) {
+                                    Text("星垂包范围（最近 N 个星光包）", color = Color(0xFF9AA5B8), fontSize = 10.sp)
+                                    Row(
+                                        Modifier.fillMaxWidth().padding(start = 8.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(2.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        listOf(20 to "最近20", 50 to "最近50", 100 to "最近100", 200 to "最近200").forEach { (n, label) ->
+                                            TextButton(
+                                                enabled = !svBusy && svRange != n,
+                                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                                                onClick = { svRange = n; svSelected = emptySet() },
+                                            ) {
+                                                Text(label, color = if (svRange == n) FieldOk else FieldAccent, fontSize = 10.sp)
+                                            }
                                         }
                                     }
                                 }
-                                if (svLoading) {
-                                    Text("正在扫描星光包…", color = FieldWarn, fontSize = 11.sp)
-                                } else if (svPackages.isEmpty()) {
-                                    Text("没有可用星光包；请先采集或导出到 sessions。", color = FieldWarn, fontSize = 11.sp)
-                                } else {
-                                    svPackages.forEach { f ->
-                                        Row(
-                                            Modifier.fillMaxWidth()
-                                                .clickable { svSelected = if (f.name in svSelected) svSelected - f.name else svSelected + f.name }
-                                                .padding(vertical = 2.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
+                                // 列表独立滚动；只有这块随包数量滚动，底部按钮/进度条固定
+                                Box(
+                                    Modifier.weight(1f, fill = false)
+                                        .fillMaxWidth()
+                                        .heightIn(min = 88.dp, max = 260.dp)
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(Color(0xFF0A101A)),
+                                ) {
+                                    when {
+                                        svLoading -> Text("正在扫描星光包…", color = FieldWarn, fontSize = 11.sp, modifier = Modifier.padding(10.dp))
+                                        svPackages.isEmpty() -> Text("没有可用星光包；请先采集或导出到 sessions。", color = FieldWarn, fontSize = 11.sp, modifier = Modifier.padding(10.dp))
+                                        else -> Column(
+                                            Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 2.dp, vertical = 2.dp),
                                         ) {
-                                            Checkbox(
-                                                checked = f.name in svSelected,
-                                                onCheckedChange = null,
-                                            )
-                                            Text(
-                                                f.name.removeSuffix(".zip"),
-                                                color = Color(0xFFBFD0E8), fontSize = 11.sp,
-                                                maxLines = 1,
-                                            )
+                                            svPackages.forEach { f ->
+                                                Row(
+                                                    Modifier.fillMaxWidth()
+                                                        .clickable { svSelected = if (f.name in svSelected) svSelected - f.name else svSelected + f.name }
+                                                        .padding(vertical = 2.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                ) {
+                                                    Checkbox(
+                                                        checked = f.name in svSelected,
+                                                        onCheckedChange = null,
+                                                    )
+                                                    Text(
+                                                        f.name.removeSuffix(".zip"),
+                                                        color = Color(0xFFBFD0E8), fontSize = 11.sp,
+                                                        maxLines = 1,
+                                                    )
+                                                }
+                                            }
                                         }
                                     }
                                 }
-                                Spacer(Modifier.height(8.dp))
+                                // 结果文本可独立滚动（固定高度上限），不会把底部按钮顶走
+                                if (svEval.isNotBlank() || svMsg.isNotBlank()) {
+                                    Spacer(Modifier.height(4.dp))
+                                    Column(
+                                        Modifier.fillMaxWidth().heightIn(max = 140.dp).verticalScroll(rememberScrollState()),
+                                    ) {
+                                        if (svEval.isNotBlank()) {
+                                            Text(svEval, color = Color(0xFFBFD0E8), fontSize = 11.sp)
+                                        }
+                                        if (svMsg.isNotBlank()) {
+                                            Spacer(Modifier.height(4.dp))
+                                            Text(svMsg, color = FieldOk, fontSize = 11.sp)
+                                        }
+                                    }
+                                }
+                                // 进度条/底部按钮固定，不随列表/结果滚动
+                                if (svBusy) {
+                                    Spacer(Modifier.height(4.dp))
+                                    LinearProgressIndicator(Modifier.fillMaxWidth())
+                                }
+                                Spacer(Modifier.height(6.dp))
                                 Row(Modifier.horizontalScroll(rememberScrollState())) {
                                     TextButton(
                                         enabled = !svBusy,
+                                        contentPadding = PaddingValues(horizontal = 5.dp, vertical = 2.dp),
                                         onClick = { svImportLauncher.launch(arrayOf("application/json", "text/plain", "*/*")) },
                                     ) { Text("导入 JSON", color = FieldAccent, fontSize = 12.sp) }
                                     TextButton(
                                         enabled = !svBusy && selectedPackages.isNotEmpty(),
+                                        contentPadding = PaddingValues(horizontal = 5.dp, vertical = 2.dp),
+                                        onClick = {
+                                            svScope.launch {
+                                                runStarVerticalEvaluate(selectedPackages)
+                                            }
+                                        },
+                                    ) { Text("开始评估", color = FieldOk, fontSize = 12.sp) }
+                                    TextButton(
+                                        enabled = !svBusy && selectedPackages.isNotEmpty(),
+                                        contentPadding = PaddingValues(horizontal = 5.dp, vertical = 2.dp),
                                         onClick = {
                                             svScope.launch {
                                                 runStarVerticalAuto(false, selectedPackages)
@@ -1255,20 +1442,9 @@ fun FieldScreen(
                                     ) { Text("自动评估并写入", color = FieldAccent, fontSize = 12.sp) }
                                     TextButton(
                                         enabled = !svBusy && selectedPackages.isNotEmpty(),
+                                        contentPadding = PaddingValues(horizontal = 5.dp, vertical = 2.dp),
                                         onClick = { svForceConfirm = true },
-                                    ) { Text("强制写入（绕过安全闸）", color = FieldWarn, fontSize = 12.sp) }
-                                }
-                                if (svBusy) {
-                                    Spacer(Modifier.height(6.dp))
-                                    LinearProgressIndicator(Modifier.fillMaxWidth())
-                                }
-                                if (svEval.isNotBlank()) {
-                                    Spacer(Modifier.height(8.dp))
-                                    Text(svEval, color = Color(0xFFBFD0E8), fontSize = 11.sp)
-                                }
-                                if (svMsg.isNotBlank()) {
-                                    Spacer(Modifier.height(8.dp))
-                                    Text(svMsg, color = FieldOk, fontSize = 11.sp)
+                                    ) { Text("强制写入", color = FieldWarn, fontSize = 12.sp) }
                                 }
                             }
                         },
@@ -1565,14 +1741,18 @@ fun FieldScreen(
                             }
                         }
                         "标定" -> {
-                            Text("标定（外参 / 内参）", color = FieldAccent, fontSize = 16.sp, fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold)
+                            Text("标定（三件事，按顺序做一次即可）", color = FieldAccent, fontSize = 16.sp, fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold)
                             Spacer(Modifier.height(6.dp))
                             Text(
-                                "IMU 零偏已移至「设置 → IMU 加速度计零偏标定」：独立全屏页面，标定时不启用相机。" +
-                                    "本页做 ② 星空外参、③ 内参。",
+                                "① IMU 零偏（任意姿态拟合，全屏弹窗，标定时自动暂停相机）→ ② 外参（三脚架星空）→ ③ 内参（点阵，最后做）",
                                 color = Color(0xFFBFD0E8), fontSize = 11.sp,
                             )
                             Spacer(Modifier.height(10.dp))
+                            CalibEntry(
+                                title = "① IMU 零偏标定（任意姿态拟合）",
+                                desc = "进入后是全屏弹窗；打开时自动暂停并释放相机预览（相机不亮），关闭后恢复。任意稳定姿态静置 12 s，至少 6 个、建议 8–12 个不同朝向，不必六面/水平；结果与已存值并列，手动保存后按钮锁定“已保存”。",
+                                action = "开始零偏标定",
+                            ) { openSheet = null; showBiasCal = true }
                             CalibEntry(
                                 title = "② 星空外参：采集（三脚架手眼，采集后自动评估；手动评估见②b）",
                                 desc = "三脚架固定；每帧换角度（左右 3、俯仰 3、绕光轴滚转 2），停稳再拍；采用 0.2 s 短曝光避免拖尾；拍满 8 帧后本机离线估计，通过则自动写入。",

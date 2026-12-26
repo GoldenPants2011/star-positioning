@@ -50,7 +50,7 @@ fun StarPosApp() {
     var tab by remember { mutableStateOf(AppTab.HOME) }
     var showSelfCheck by remember { mutableStateOf(false) }
     var showLogs by remember { mutableStateOf(false) }
-    var showBiasCal by remember { mutableStateOf(false) }
+    var showZenith by remember { mutableStateOf(false) }
     var showPresets by remember { mutableStateOf(false) }
     var showCleanup by remember { mutableStateOf(false) }
     var showPlumbTool by remember { mutableStateOf(false) }
@@ -71,9 +71,8 @@ fun StarPosApp() {
                 SelfCheckScreen(onBack = { showSelfCheck = false })
             } else if (showLogs) {
                 LogBrowserScreen(onBack = { showLogs = false })
-            } else if (showBiasCal) {
-                // 独立全屏标定页：不组合 FieldScreen/相机预览；从设置页进入。
-                BiasCalibrationScreen(onBack = { showBiasCal = false })
+            } else if (showZenith) {
+                ZenithDiagramScreen(onBack = { showZenith = false })
             } else if (showCleanup) {
                 CleanupScreen(onBack = { showCleanup = false })
             } else if (showPresets) {
@@ -109,7 +108,11 @@ fun StarPosApp() {
                                     onOpenPlumbTool = { showPlumbTool = true },
                                     onOpenProfiles = { showProfiles = true },
                                 )
-                                AppTab.SESSIONS -> SessionsScreen(onOpenResults = { tab = AppTab.RESULTS }, onOpenCleanup = { showCleanup = true })
+                                AppTab.SESSIONS -> SessionsScreen(
+                                    onOpenResults = { tab = AppTab.RESULTS },
+                                    onOpenCleanup = { showCleanup = true },
+                                    onOpenZenith = { showZenith = true },
+                                )
                                 AppTab.SETTINGS -> SettingsScreen(
                                     nightMode = night,
                                     onNightModeChange = { night = it; prefs.edit().putBoolean("night", it).apply() },
@@ -119,7 +122,6 @@ fun StarPosApp() {
                                         prefs.edit().putBoolean("color_assist", it).apply()
                                     },
                                     onOpenSelfCheck = { showSelfCheck = true },
-                                    onOpenBiasCalibration = { showBiasCal = true },
                                     onOpenLogs = { showLogs = true },
                                     onOpenPresets = { showPresets = true },
                                     onOpenCleanup = { showCleanup = true },

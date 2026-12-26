@@ -6188,3 +6188,383 @@ r_pred = u_direct − 2(u_direct·n)n            // 应在水平面下方
 - **测试/构建/安装**：默认全套回归 **82 suites / 167 tests，0 failed/error/skipped**（3m31s，日志 `build/full-tests-134.log`）；`docs/function-index.md` 重生成 **916** 符号（旧912）；README 更新到0.9.134-M2(186)、hash/size、UI入口/全屏/保存锁、原理/使用说明、docs索引；Review 生成脚本动态读版本/APK SHA，重新生成 manifest 0.9.134/1DEB…（可选）。
   - final release `starpos-0.9.134-M2-release.apk`：**59,302,095 B**，versionCode **186**，SHA-256 `1DEBD375AC03AC893AB680D7A07D370657AE099EE1228048C891AB6FF6C07E89`，release 证书指纹 `25f913…f012a`；`adb install -r` 成功，versionCode186 已运行；安装后保留标定数据（当前已存新 bias 25.54/−18.86/1.18 mg），未改外参/星垂 profile。构建日志 `build/assemble-release-134-signed.log`。
 - 未 commit/push。下一步：用户可重新到设置→IMU 标定试新全屏流程（6–12姿态）；若需要保存按钮锁定视觉验证可再采一次（代码已锁定并显示已保存）。其余待办同前（新夜天曝光、B星包有解率、AccelMap等）。
+
+## 221. 0.9.135：IMU 标定回采集→标定全屏弹窗（暂停相机）+ 天顶误差示意（星空图像叠底版）
+
+### 221.1 IMU 标定入口回原位 + 全屏 Dialog + 相机暂停
+
+- 用户要求：IMU 标定入口放回“现场采集 → 标定”的 `① IMU 零偏`；点进去仍是**全屏弹窗**（不是全屏 route 页面）；标定时相机不能亮/启用。
+- `FieldScreen` 恢复 `showBiasCal` 状态与标定 sheet 的 `① IMU 零偏标定（任意姿态拟合）` 卡片（三件事顺序：① IMU 零偏 → ② 外参 → ③ 内参），移除“已移至设置”的提示；`BiasCalibrationDialog` 用 `Dialog(usePlatformDefaultWidth=false, decorFitsSystemWindows=false)` 包住现有 `BiasCalibrationScreen`，采集中 `onDismissRequest`/BackHandler 不关闭；`onRunningChange` 通知 running 状态。
+- `FieldSessionController.pausePreview()`（0.9.135 新）：取消 starProbe/aim/shake Job、停止 compassAim/shakeMonitor、`camera?.close()`、camera=null、opening=false，state.cameraStatus=“标定中（相机已暂停）”、清 previewBitmap/marks；**不取消 controller scope、不停 IMU/GNSS**。`FieldScreen` 的 `LaunchedEffect(textureView, permsGranted, controlsLoaded, showBiasCal)`：showBiasCal=true 调 pausePreview()，关闭后调 openPreview(tv) 自动重建相机/恢复找星/对准监视。`onScreenResumed` 在 cam==null 时也会重开，和 LaunchedEffect 的 openPreview 幂等。
+- `SettingsScreen` 移除 IMU 标定分组、`onOpenBiasCalibration` 参数和 `accelBiasSummary`；`App.kt` 移除 `showBiasCal` route/回调；`HomeScreen` 的原理/使用说明/重标条目/首页提示同步改为“采集→标定→①”、全屏弹窗自动暂停相机；`BiasCalibrationScreen.kt` 注释同步。
+- 真机（最终 0.9.135-M2 安装后复验）：采集→标定点开，屏幕显示“IMU 零偏标定 / 全屏 · 相机不启用 / 当前已存 25.5, -18.9, 1.2 mg（12-23 21:15）· 等效倾斜 1.82° / 已采 0/12”；清 logcat 后进入只出现 `Ctl: preview paused for calibration; camera closed` + `BiasCal: screen open stored bias mg=(25.54, -18.86, 1.18) savedAt=...`，无 Cam/Ctl 预览/找星日志；关闭弹窗出现 `BiasCal: screen closed samples=0 result=no saved=false` → `Cam: applyPreview mode=0...`/`Ctl: aim monitor started: compass=true`，预览恢复。没有保存新零偏，当前已存/active 仍为 `(25.54, −18.86, 1.18) mg`，外参/星垂未改。
+
+### 221.2 天顶误差示意（用户校正：要带星空图像叠底的 annotated-grid 风格）
+
+- 初版按“全天 RA/Dec 等距天球图 + 切平面放大 + 右侧每页5帧”实现；用户查看后指出：“应该是像 `\\diagnostics\\20261222-star-points` 这里，带有星空图像叠底的天顶图”。已按该样式重做最终版：**每张图取一个真实星光帧的原始亮度图为底**，叠加 RA/Dec 网格/估计天顶/GNSS真天顶/匹配星编号/右下放大误差窗，右侧逐帧简化数据+最亮5颗匹配星。
+- 数据层：`FieldAnalyzer` 的 `FrameAnalysis` 扩展 `zenithTod`、`rotationTod`（位置解算使用的 camera→TOD 姿态）、`upModelCam`（外参+星垂修正后的 upForPos 相机系）、`camera`、`matchedStars`；新增 `MatchedStarPoint`（像面 x/y、flux/peak、星等/HR、星表 RA/Dec、单星残差）。`FieldAnalyzer` 记录实际用于最终 `plate` 的 filtered candidates 列表 `plateCandidates`，`plate.matches.detectionIndex` 映射到它（与 StarPointAnnotationExportTest 相同口径），按 flux 降序存最亮匹配星；旧包/解不出帧不影响字段默认值。
+- `ZenithErrorModel`（field，0.9.135 新）：`analyze(file, catalog, extrinsic, starVertical)` 沿用 `BundleReader`+`FieldAnalyzer.analyze`（当前 active 标定/星表）；只取 index≥0 且有 `zenithTod` 的真实帧；估计天顶 `z=R_tod·upForPos`；GNSS 可用时真天顶 `RA=GAST(t)+λ, Dec=φ`，误差=估计−真（东/北切平面，角秒，另给精确夹角）；多帧先按 `GAST首帧−GAST帧` 绕赤轴旋转到首帧 TOD 参考再比较（`rotateRaTod` 有纯测），避免地球自转造成 RA 假差；同时保留各帧相机系 `upTruthCam = R_tod^T·真天顶TOD` 与原始 `rotationTod/upModelCam/camera` 供像面投影；`filePath` 供渲染器读取原始帧亮度。无 GNSS 时 `truth=null`：不伪造真值/误差，给相对估计均值离散、`error*=null`、`truthRa/Dec=null`；若相对离散 >30′ 追加警告（旧包/低匹配/标定不适用），CSV `mode=relative_dispersion_only`、`error_*` 留空、`relative_*` 有值。`PackageDiagram.pageCount()=max(1,可用帧数)`、`frameAt(page)` 自动钳制；`csv()` 导出当前包全部可用帧。
+- `ZenithDiagramRenderer`（ui，0.9.135 新，最终 1080×900 竖版）：
+  - 左侧 704×528（4:3）真实星空底图：`BundleReader.loadFrame(frameIndex).luminance` → 0.5%/99.85% 分位拉伸 + γ=0.62 → Bitmap；读不到时显示警告而非伪造星点。
+  - 叠加：以当帧 `R_tod`、`camera` 将 TOD 赤经（每15°/青线、标签 `RA xxhxxm`）/赤纬（每5°/绿线、每10°标 `Dec ±xx°`）投影，`Refraction.apparent` 朝模型天顶折射改正，`CameraIntrinsics.project` 处理针孔/鱼眼；标签避让右下放大窗并不重叠。
+  - 估计天顶（橙色十字+“估计天顶（模型）”）/GNSS真天顶（青色十字+“真天顶(GNSS)”）直接投相机系 `upModelCam/upTruthCam`；画外/镜头后方只在画面上方提示“在画外”，不伪造位置；真→模型像面偏移画线。
+  - 最亮5颗匹配星：黄圈 + 1..5 编号徽标，像面 x/y 用 camera.width/height 缩放到 704×528。
+  - 右下“天顶误差矢量（放大）”小窗：GNSS可用原点=真天顶、箭头=估计−真像面偏移，小误差也归一化到可见长度（方向不变），标 Δθ″、E/N（≥600″时角分）与像面 dx/dy px；GNSS不可用只画相对均值离散（归一化箭头，E/N 用切平面角秒/角分，标“GNSS不可用/非真误差”）；若天顶在镜头后方给提示。
+  - 右侧 332×528 简化数据：帧号、GNSS/无GNSS徽标、估计−真天顶（或相对离散）、E/N、星图匹配数/RMS、重力σ、本帧位置差、UTC；最亮5颗匹配星逐星 `HR/mag/单星残差″` + `px(x,y) α… δ…`（星表 RA/Dec）。旧包无匹配星时有提示。
+  - 底部：GNSS真值/无GNSS说明、共同时刻归算、跳过帧、网格投影/折射口径、每图一帧/右侧前5简化说明；LRU 3 张提示。
+- `ZenithDiagramScreen`（ui，0.9.135 新）：会话页标题行新增「天顶图」入口（`SessionsScreen(onOpenZenith)`，App route `showZenith`）；首次自动选最新 `star-` 包并加载；「选择数据包」AlertDialog 可多选最多12个（滚动列表，按会话列表顺序保存选择，默认当前多选），上一包/下一包；每帧一页，上一帧/下一帧；加载态/错误态/无可用帧；PNG（当前帧）/CSV（当前包）SAF `CreateDocument` 导出+Toast；`bitmapCache=BoundedLruCache<String,Bitmap>(3)`（键 包名|帧页）、`dataCache=BoundedLruCache<String,PackageDiagram>(4)`，离开清引用；使用当前 active `CalibrationProfiles` 的 ext/sv、`CatalogHolder.catalog`；不写标定。
+- `BoundedLruCache`（core，0.9.135 新）：线程安全 `LinkedHashMap(accessOrder=true)` 的 `removeEldestEntry(size>maxEntries)`；get 刷新访问序；不主动 recycle（当前 UI 可能仍引用，交 GC）；供示意图/分析结果限量缓存。`ZenithErrorModelTest` 8 tests：球面天顶/切平面 E/N/精确夹角、`rotateRaTod` 归算、每帧分页钳制、GNSS可用统计+CSV、GNSS不可用CSV空 error/相对字段、nice 量程、LRU 淘汰/访问刷新、真实 005013（有GNSS、有几何/匹配星字段）、旧 20261122-190714 无GNSS（net位置不作可信真值、相对离散/警告/CSV mode）。
+
+### 221.3 测试、构建与真机验证
+
+- 默认全套回归：**83 suites / 175 tests，0 failed / 0 errors / 0 skipped**（4m19s，日志 `build/full-tests-135-underlay.log`）；`ZenithErrorModelTest` 8/8；`ArbitraryPoseBiasCalibrationTest` 5、`DiagLogMergeTest` 5 继续通过。`tools/build_function_index.py` 重生成 `docs/function-index.md` 973 符号。
+- 最终 release：`app/build/outputs/apk/release/starpos-0.9.135-M2-release.apk`，版本 **0.9.135-M2 / versionCode 187**，**59,433,163 B**，SHA-256 `0D0F7B6E229CC223605EAA693709EC9EAB614A60ADC9211DA495C1EAB0B553F6`；`--rerun-tasks :app:assembleRelease` 成功，release 证书 `CN=Star Position, OU=Release, O=GoldenPants2011...` SHA-256 `25f9130186c8ace5f790c8e161cbdc34a681e0b7cdace62d347c31344e5f012a` 与手机一致；`adb install -r` 成功，保留数据/标定；`dumpsys package` 确认 versionCode=187/versionName=0.9.135-M2。README/PROGRESS/THIRD-PARTY/HomeScreen 文档同步。
+- 真机天顶图验证（最终 0.9.135-M2）：
+  - 选 2 个包（最新星包 025131 无可用星图帧 → 空态“无可用星光帧”正常；005420 有解）→ 005420 帧#0：星空底图为真实灰度星野（可见亮星），叠加 RA/Dec 青/绿网格与标签（RA 04h–08h、Dec −10°..+30°）、估计天顶橙色十字与真天顶青色十字（几乎重合）、5颗最亮匹配星黄圈编号；右下放大窗箭头可见（Δθ=359.3″，E=−359.3″，N=−0.8″，像面 dx=+1.1 dy=−0.3 px）；右侧帧#0：GNSS±3.8m、匹配5、RMS132.0″、重力σ0.058°、位置差11.1km、匹配星 HR2943/HR2990/HR1887/HR2777/HR2484 等；截图 `build/zenith-135-starfield2.png`（更新后最终截图 `build/zenith-135-final-starfield.png`、导出的原图 `build/exported-zenith-135.png` 1080×900）。
+  - 导出：点“导出 PNG（当前帧）”→ 系统“保存到下载内容”预设 `zenith-star-cam0-session-20261222-005420-f0.png` → 保存成功，`/sdcard/Download/...png` 754,117 B（1080×900，与截图原图一致）；点“导出 CSV（当前包）”→ `zenith-star-cam0-session-20261222-005420.csv` 415 B，表头含 `package,frame,utc_ms,mode,est_ra_deg,est_dec_deg,true_ra_deg,true_dec_deg,error_east_arcsec,error_north_arcsec,error_arcsec,relative_*,rms_arcsec,matched,gravity_sigma_deg,truth_error_km`，首行 `gnss_truth ... -359.2730,-0.7750,359.2740 ... 131.9727,5,0.058,11.097`。验证后手机 Downloads 中测试导出文件已清理，本地 build 保留副本。
+  - GNSS 不可用分支：用旧 `session-20261122-190714.zip`（网络定位，非可信真值；2 个可用估计天顶帧）临时复制成 `star-cam0-session-20261223-230000.zip` 并 touch 成最新进入；显示“GNSS 不可用 · 无真值”，无真天顶十字/无绝对误差，右侧“相对离散 147227.4″（非真误差）”，放大窗为相对离散箭头、警告色，notes 有相对离散>30′异常提示；旧帧彼此不一致导致相对离散巨大属真实输入质量（已警告，不是伪造误差）；临时包已从手机 sessions 删除。截图 `build/zenith-135-starfield-nognss2.png`（当时临时包已删，底图显示不可读提示，其余分支正常）。
+  - 标定相机暂停/恢复真机日志最终复验（23:13:34/36，见 221.1）；未改 active 标定/零偏/外参/星垂。
+- 已知限制（本版范围内）：示意图固定 1080×900 竖版（左侧星野+右侧简化数据，不是宽屏 annotated-grid 3098×1536 排版的 1:1）；只画可用星光帧（内部叠加帧 index=-1 不计）；右侧只展示最亮5颗匹配星的简化数据，完整逐星明细尚未加入 CSV；PNG 一次导出当前帧（多帧需翻帧逐个导），CSV 一次导当前包全部可用帧；旧包/当前标定不适用的帧可能只有低匹配/巨大相对离散，按警告呈现；读不到原始帧/底图时会提示但仍画网格；分析/首次读底图大包需数秒，缓存3张/分析4个。无推送/提交。
+
+### 221.4 下一步建议
+
+- 用户在手机上检查最终版：会话页右上「天顶图」→ 选择数据包 → 005420 等有解星光包看星空叠底图；翻帧/翻包；导出 PNG/CSV。
+- 如需完全复刻诊断脚本的宽屏 annotated-grid（左大星空图+右多颗星/更多参数）或把逐星明细加入 CSV/分页，可作为后续迭代；目前优先保证手机竖屏可读与内存有界。其余待办同前（新夜天曝光、B星包有解率、AccelMap 等）。
+
+## 222. 0.9.136：天顶图沉浸全屏、自动/手动旋转与 RA/Dec 网格边缘平滑
+
+### 222.1 用户要求
+
+- 天顶图加入全屏显示按钮（或默认全屏），让星空图尽量占据屏幕较多画幅；
+- 系统未开启屏幕方向锁定时自适应旋转显示相关文字内容；系统开启方向锁定时显示一个手动旋转画面的按钮，相关文字内容跟随画面方向；
+- 部分渲染画面中的赤经、赤纬线在靠近边缘位置呈波浪、折线，不是平滑曲线 → 修复。
+
+### 222.2 实现
+
+- **三版式渲染** `ZenithLayout`（`ZenithDiagramRenderer.kt`）：`STANDARD 1080×900`（普通页保持原布局）、`FULL_PORTRAIT 1080×2400`（星野 `1056×792` 占满竖屏宽度、数据面板按逻辑332×528的2×放大成664×1056居中，下方大号说明）、`FULL_LANDSCAPE 2400×1080`（星野 `1100×825`，数据面板1.55×=515×818，最右说明列x1675宽709；底部留出全屏控制条空间、顶部给按钮带留白）。星空图仍用逻辑 `704×528` 坐标绘制（底图亮度拉伸、网格、天顶、匹配星、右下放大窗不变），由 Canvas 矢量缩放到目标星野矩形；右侧数据面板仍用逻辑 `332×528`，由画布缩放到各版式。**同时修正数据面板逻辑坐标偏移**：此前改用逻辑数据面板（top=0）时 y 仍沿用旧绝对坐标（top=112），造成1152/架空标题、底部第5颗星被截；减去112后标题/5颗星/数据在普通/全屏各版式均完整顶对齐，并加 `clipRect` 防溢出。
+- **全屏查看**（`ZenithDiagramScreen.kt` 新 `ZenithFullscreenViewer`）：普通页右上「全屏」、点图、图下「全屏查看（大星野）」都可进入；`viewer`/`manualRotated` 用 `rememberSaveable`。进入后 `WindowInsetsControllerCompat.hide(systemBars)` 隐藏状态/导航栏并设 `BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE`；退出恢复系统栏。顶部悬浮「退出全屏」+（仅系统锁定时）「旋转画面 90°」/「恢复竖屏画面」；底部半透明条「‹ 上一帧 / 帧 i/n · #idx / 下一帧 › / 导出 PNG / 导出 CSV」；全屏时硬件返回先退出全屏。全屏 PNG 导出当前版式位图（FULL_PORTRAIT 1080×2400 / FULL_LANDSCAPE 2400×1080）；手动横置时导出未旋转的自然横版；CSV 仍当前包全帧。缓存键加入 `layout.key`（仍最多3张 Bitmap LRU）。
+- **自动旋转适配**：`readSystemAutoRotate()` 读 `Settings.System.ACCELEROMETER_ROTATION`；`ContentObserver` 监听该设置 URI + `LifecycleEventObserver` ON_RESUME 刷新。`MainActivity` manifest 增加 `android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"`，避免旋转重建丢状态。`DisposableEffect(viewer, autoRotate, activity)`：仅全屏时自动旋转开 → `requestedOrientation=SCREEN_ORIENTATION_UNSPECIFIED`（尊重系统方向旋转，原地 config change）；自动旋转关 → `SCREEN_ORIENTATION_PORTRAIT`。退出全屏/离开强制恢复 `SCREEN_ORIENTATION_PORTRAIT`（其他页面仍竖屏）。自动旋转开时：viewerLayout 按 `LocalConfiguration.orientation` 自动选 FULL_PORTRAIT/FULL_LANDSCAPE，不显示手动旋转按钮；图内所有 Canvas 文字、数据、说明、悬浮按钮按当前窗口方向正向排版，`windowLandscape` 变化即时生效。
+- **手动旋转（系统锁定方向）**：自动旋转关时窗口保持竖屏，viewerLayout 默认 FULL_PORTRAIT，显示「旋转画面 90°」。点击后 `manualRotated=true` → 渲染 FULL_LANDSCAPE (2400×1080)，Compose 用
+  `Box(Modifier.requiredSize(width = hDp, height = wDp).graphicsLayer { rotationZ = 90f })` 把**整个横版全屏查看层**（星图+所有文字+悬浮按钮）旋转90°居中放入竖屏窗口；物理横持手机即可正向阅读；按钮变「恢复竖屏画面」，再点 `manualRotated=false` 转回竖版 FULL_PORTRAIT。已真机验证旋转后点击「恢复竖屏画面」能正确命中并转回竖屏（Compose graphicsLayer 命中变换正常）。退出全屏恢复正常页/系统栏/竖屏锁定。
+- **RA/Dec 边缘波浪/折线修复**：
+  1. 旧实现固定粗步长（RA线0.75°、Dec线1.25°）+ 粗跳变断线，近边缘高曲率处投影点稀疏，呈多边形/波浪。改为 `drawProjectedCurve()` 自适应细分：基准1°步长，逻辑像面弦长>9px 或（depth>0且中点偏离弦>0.28px）继续二分；端点 null（跨相机平面/镜头后方）以二分定位边界至深度9；纯线段绘制改 `Path` + `drawPath`，Paint `strokeCap/Join=ROUND`；仅保留与画布扩展边距相交的子段。
+  2. `projectSky`：相机系 z≤0.05（贴近相机平面/背后）直接不投，像面坐标 >10×最大边直接丢弃，避免 z→0 导致坐标飞散、折线。
+  3. 折射改 `apparentSmooth()`：高度角<0°时钳制到0°计算修正（常数），不再走 Bennett 低空分支的突变（原 `Refraction.correctionArcsec` 在 h<-2°→0、-2..-1°钳制→跳变），近地平线/画面下缘网格不再出现硬折；>0°与原公式一致。
+  4. RA网格每15°、Dec每5°；标签候选每1.5°采样、避让右下放大窗/标签矩形不重叠。
+- 文档：`HomeScreen` 原理说明新增「全屏与旋转（0.9.136）」「网格平滑（0.9.136修复）」并更新布局/状态/导出说明；使用说明新增「全屏」「旋转」条目并更新读图/导出/限制；README 功能、§12.3 状态、§13 函数表更新；THIRD-PARTY 加 0.9.136 原创说明；`docs/function-index.md` 重生成 **987** 符号（旧973）。
+
+### 222.3 测试、构建与真机验证
+
+- 默认全套回归：**83 suites / 176 tests，0 failed / 0 errors / 0 skipped**（4m25s，日志 `build/full-tests-136.log`）；`ZenithErrorModelTest` 9/9（新增 `fullscreen layouts match portrait and landscape phone orientations`）。最终 `assembleRelease --rerun-tasks` 成功（`build/assemble-release-136-final.log`）。
+- 最终 release：`app/build/outputs/apk/release/starpos-0.9.136-M2-release.apk`（并复制 `release/`），版本 **0.9.136-M2 / versionCode 188**，**59,465,959 B**，SHA-256 `29C568030255A071809E826BD18AA5773FDF4BBEECB090A2DF8B30F6F8A77D8A`；release 证书 CN=Star Position, SHA-256 `25f9130186c8ace5f790c8e161cbdc34a681e0b7cdace62d347c31344e5f012a` 与手机一致；`adb install -r` 成功保留数据/标定；`dumpsys package` 确认 versionCode=188/versionName=0.9.136-M2。
+- 真机验证（真机 1080×2400，自动旋转设置初始/最终 `accelerometer_rotation=0,user_rotation=0,wm lock 0`）：
+  - **普通页**：1080×900 标准图、右上「全屏」、图下「全屏查看（大星野）」「导出 PNG」「导出 CSV」；数据面板 y 修正后标题/5星均完整；截图 `build/zenith-136-normal3.png`（及最终 `build/zenith-136-final-normal.png`）。
+  - **全屏竖版（系统旋转锁定时）**：点「全屏」→ 隐藏系统栏；FULL_PORTRAIT 1080×2400：星野 1056×792 占满宽度、数据面板2×大号、全部5星可见，顶部「退出全屏」「旋转画面 90°」，底部悬浮条；截图 `build/zenith-136-full-portrait2.png` / 最终 `build/zenith-136-final-restored.png`。
+  - **手动旋转**：点「旋转画面 90°」→ FULL_LANDSCAPE 2400×1080 整层旋转进竖屏窗口；将截图逆时针旋正后查看：星野1100×825、右侧放大数据515×818、最右说明列全部正向清晰，底部按钮条不再遮挡#5星/页脚（数据面板底934<控制条起点~951）；截图 `build/zenith-136-manual3.png`（PIL 旋正后）。点旋转后 uiautomator 返回旋转后的 bounds（如「恢复竖屏画面」[842,221][977,446]），点其中心 (909,333) 成功回到竖版且按钮变回「旋转画面 90°」；最终版复验同样通过。点「退出全屏」（竖版下 [28,104][197,239] 中心 (112,171)）回到普通页、系统栏恢复。
+  - **自动旋转开**：临时 `settings put system accelerometer_rotation 1`，在全屏中应用立即切到 2400×1080（FULL_LANDSCAPE）横版；uiautomator 无「旋转画面 90°」按钮，只有「退出全屏」/底部翻帧导出；截图 `build/zenith-136-auto-portrait.png`（2400×1080，横向自动版式，005420/旧包均验证）。`cmd window user-rotation lock 0` 使系统把 auto 置0后，ContentObserver 立即让手动旋转按钮出现在竖版（真机截图 `zenith-136-auto-afterlock0.png`）；再 `settings put system accelerometer_rotation 1` 后应用又回横版无旋转按钮。测试结束恢复 auto=0/user=0/wm lock0 并 force-stop；未改用户其他设置。
+  - **翻帧**：旧包 `session-20261119-011848` 临时改名复制为 `star-cam0-session-20261223-240000.zip` 并 touch；全屏底部点「下一帧」→ 帧 1/5·#0 变为 帧 2/5·#1，画面/数据/星点随之更新；截图 `build/zenith-136-old-full-frame2.png`。
+  - **宽视场网格平滑**：上述旧包（视角倾斜、Dec弧线/RA斜线贴近四边）在普通/全屏竖版/手动横版2400×1080下，边缘 RA/Dec 曲线连续平滑，无波浪/折线；截图 `build/zenith-136-old-normal2.png`、`build/zenith-136-old-manual.png`（2400×1080 旋正）。修复前后算法点见 222.2。
+  - **全屏导出**：自动横版全屏点「导出 PNG」→ 系统保存对话框预设 `zenith-star-cam0-session-20261223-240000-f0-fullLandscape.png`（2400×1080，2,106,424 B）保存/拉取成功（`build/zenith-136-exported-fullLandscape.png`，PIL 读尺寸 2400×1080）；随后清理手机 Downloads 测试文件。普通页/之前0.9.135已验导出；全屏竖版导出逻辑同路径（当前位图）。
+- 清理与注意：临时包 `star-cam0-session-20261223-240000.zip` 已删除；测试导出文件已删；最终手机停在 0.9.136-M2 普通天顶图页。**副作用**：QA 期间对 `star-cam0-session-20261222-005420.zip` 与 `session-20261119-011848.zip` 执行过触碰 mtime（用于自动选中）；`adb shell touch -d/-t` 在手机 /sdcard FUSE 上返回 Operation not permitted，无法恢复原时间戳，二者文件内容未改，仅会话列表中这两条的排序位置可能提前。其余临时包/导出/系统旋转设置均已恢复。
+
+### 222.4 已知限制与下一步
+
+- 全屏横/竖版式针对 1080×2400 手机精确铺满；其他分辨率/比例由 Compose Fit 等比留边；全屏时顶部悬浮按钮略微覆盖星图左上角（不遮标题/数据）。
+- 自动旋转仅在全屏查看时改变 Activity 方向（普通页仍保持竖屏标准布局）；系统自动旋转开关按标准 `ACCELEROMETER_ROTATION` 读取，个别 OEM 额外锁可能有差异。
+- 手动旋转为单按钮 90° 切换（横版→恢复竖版），未提供任意角度旋转/双指缩放；全屏横置时导出的是未旋转自然横版 PNG（便于从文件直接正向打开）。
+- 缓存仍3张 Bitmap（全屏位图约10MB/张，LRU控制上限）+4包分析；网格自适应细分增加投影点数但渲染在后台线程并缓存，实际切版式约数秒内。
+- 未 commit/push。下一步：用户在手机「天顶图」→ 全屏查看大星野并测试旋转/翻帧；继续跟踪宽视场/鱼眼极端边缘平滑与所需导出格式。
+
+## 223. 0.9.137：全屏连续旋转、横版紧凑星野与星对矢量天顶
+
+### 223.1 用户要求
+
+- 全屏页旋转按钮“持续运行，允许连续旋转”（不再只能切换一次/出现“恢复竖屏画面”终止）；
+- 一侧的真值、姿态信息占据较多画幅，可改缩进/字体，让星图占更多画面（排版自定）；
+- 显示**星对矢量天顶**。
+
+### 223.2 实现
+
+- **连续旋转**（`ZenithDiagramScreen.kt`）：`manualRotated: Boolean` → `rotationSteps: Int`（`rememberSaveable`，0..3）。`onRotate = { rotationSteps = (rotationSteps + 1) % 4 }`，按钮0°时显示「旋转画面 90°」，之后一直显示「继续旋转 90°」；每次点按整张全屏查看层（星图 + 所有 Canvas 文字/放大窗 + 悬浮按钮）顺时针再转90°，0→90→180→270→0 无限循环；不再有“恢复竖屏”终止态。自然层尺寸按奇偶：奇数(90/270°)用 FULL_LANDSCAPE(2400×1080) 的 `requiredSize(hDp,wDp)` 旋转90/270填入竖屏窗口；偶数0/180°用 FULL_PORTRAIT(1080×2400) 的 `requiredSize(wDp,hDp)` 旋转0/180°。退出全屏/自动旋转开启/重新进入全屏时 `rotationSteps=0`。自动旋转开启时仍无手动旋转按钮；PNG 旋转状态导出未旋转的自然版式（当前 `layout.key`）。入口点击后 `rotationSteps=0`；BackHandler 退出全屏时归0。
+- **横版紧凑排版，扩大星野**（`ZenithDiagramRenderer.kt` FULL_LANDSCAPE spec）：
+  - 星野由 1100×825 扩大为 **1280×960**（`RectF(12,108,1292,1068)`，4:3，占屏幕全高、约53%宽）；星空图逻辑704×528的叠加继续矢量缩放。
+  - 数据面板逻辑332×528 的缩放由1.55×降到 **1.35×=448×713**（`RectF(1310,112,1758,825)`）：整体字号/行距/内边距更紧，标题/帧/真值、姿态、误差、匹配星仍完整显示（星对行新增后5星仍全部在面板内）。
+  - 说明列由709px缩到 **278px**（x1772..2050，字号18/行距26，footer15）。
+  - 全屏控制由顶部/底部浮条改到**最右侧竖栏**（Compose `landscapeRail=true`：`Column(align CenterEnd)`，compact `ViewerPill` 字号11sp、内距8×6dp；退出全屏/继续旋转/上一帧/「1/1·#0」/下一帧/导出PNG/导出CSV）；渲染器在 x≥2050 留空，按钮不再遮盖星图、RA/Dec标签、数据或说明。竖版 FULL_PORTRAIT 保留顶部/底部浮条，使星野仍占满上宽。
+  - `ZenithFullscreenViewer` 参数改为 `rotationSteps/landscapeRail/compactPageLabel`；横版用右侧栏，竖版用顶/底栏；`ViewerPill` 支持 compact。
+- **星对矢量天顶**：
+  - `FieldAnalyzer.analyze(..., includeStarPairZenith: Boolean = false)` 新增可选参数（默认关，其他分析流程无额外开销；`ZenithErrorModel.analyze` 传 true）。在星解成功且有 `truth` 的帧里：用 `plateCandidates` 的过滤后检测点（与 `PlateSolver` 同一表）映射 `plate.matches`；`camList=Refraction.trueDirection(camera.unproject(det.x,det.y), gravity.upCam)`，`skyList=index.vectorOf(idToIndex[m.catalogIndex])`（`idToIndex` 由 `index.ids` 建）；`StarPairGeometry.consensus(camList, skyList, toleranceArcsec=600.0)` 得 `pairSol.rotation/support/total`；`pairRtod = if(applyPrecession) icrsToTod(jdTt)·pairSol.rotation else rotation`；`upTruthTod = V.fromRaDec(gast+rad(truth.lon),rad(truth.lat))`；`upPairCam = V.unit(transpose(pairRtod)·upTruthTod)`；`pairZenithDiffArcsec = angle(upPairCam, transpose(rotTod)·upTruthTod)`（与 Wahba 星图真天顶差）。`FrameAnalysis` 新增 `upPairCam/pairSupport/pairTotal/pairZenithDiffArcsec`（默认 null/0）；仅GNSS真值可用时计算，无GNSS全为 null/0、不伪造。
+  - `ZenithErrorModel.FramePoint/Raw` 透传这些字段；`ZenithErrorModel.csv` 追加 `pair_support,pair_total,pair_zenith_diff_arcsec,pair_zenith_available` 四列（旧列顺序/索引不变；无GNSS pair_* 为0/0/空/0）。GNSS notes 增加“紫菱形=星对矢量天顶（星对共识姿态×GNSS真顶）”；无GNSS notes 说明星对矢量天顶不可用。
+  - 渲染：`pairCol=紫`；星图 `drawZenithOnImage` 新增 `pairPt` 紫菱形（半透明填充+3.4描边）及标签「星对矢量天顶」；真天顶青十字、模型橙十字标签与星对标签通过候选位置选择避让彼此/右下放大窗；新增 `chromeAvoid=(0..300,0..96)` 使竖版全屏左上按钮不遮标签（`drawOutside` 也被移到y≥104）。`drawInset` 画紫菱形（与真天顶同一归一化放大比例，通常靠近原点；005420显示在真天顶左侧一点），副标题“原点=真；箭头=估计−真；紫菱形=星对天顶”，数值加紫色「星对−真 xx.x″」。`drawDataPanelLogical` 新增「星对矢量天顶 Δ…″ · 支持/总数」紫色行；无GNSS显示“星对矢量天顶：无（需GNSS真值）”。005420 真机显示 **星对−真 72.0″ · 5/5**；005013 回归断言 pair 非空、support>0、diff<120″（诊断基准约25.4″/0.00706°）。
+- 文档：HomeScreen 原理新增星对定义段、更新全屏/旋转/紧凑排版；使用说明更新全屏/旋转/读图/放大窗/右侧数据/无GNSS/导出/缓存；README 功能、§12.3、§13新增/更新条目；THIRD-PARTY 加0.9.137（引用项目自有 StarPairGeometry，无新增依赖/素材）；`docs/function-index.md` 重生成 **991** 符号（旧987）。
+
+### 223.3 测试、构建与真机验证
+
+- 默认全套回归：**83 suites / 176 tests，0 failed / 0 errors / 0 skipped**（4m9s，日志 `build/full-tests-137.log`）；`ZenithErrorModelTest` 9/9（扩展真实005013断言星对支持/差；无GNSS旧包断言 upPairCam=null/pairSupport=0/CSV pair列；CSV旧字段索引保持）。最终 `:app:assembleRelease --rerun-tasks` 成功（`build/assemble-release-137-final.log`）。
+- 最终 release：`app/build/outputs/apk/release/starpos-0.9.137-M2-release.apk`（并复制 `release/`），版本 **0.9.137-M2 / versionCode 189**，**59,482,343 B**，SHA-256 `44D1E0627AB65F224E21BE8C64653C1BC84D0816C788DDDC298F6F5F0B7EBE8B`；release 证书 SHA-256 `25f913…f012a` 与手机一致；`adb install -r` 成功保留数据/标定；`dumpsys package` 确认 versionCode=189/versionName=0.9.137-M2。
+- 真机 QA（先安装 draft 0.9.137 验证，再安装 final 并重点复验；005420 自动选中，自动旋转设置最终 `accelerometer_rotation=0,user_rotation=0,wm lock=0`）：
+  - **普通页/星对显示**：`build/zenith-137-normal.png`；星图/数据面板都显示星对矢量天顶（紫菱形+标签、右侧「星对矢量天顶 Δ72.0″ · 5/5」、放大窗紫菱形+「星对−真 72.0″」）；真/模型/星对标签避让后均可见。全屏竖版最终截图 `build/zenith-137-final-q0.png`（标签在顶部按钮下方可见，5颗星与星对数据行完整）。
+  - **连续旋转四向**（draft；按钮与 uiautomator bounds 实测点击）：
+    * q0 全屏竖版：按钮「旋转画面 90°」[220,104][445,239]，点(332,171) → q1；
+    * q1 横版自然层旋转90进竖屏：按钮「继续旋转 90°」[682,2184][817,2389]，点(749,2286) → q2；截图旋正 `build/zenith-137-q1.png`（2400×1080，星野1280×960+紧凑数据/说明+最右竖栏，星对紫菱形与三种标签、星对−真72.0″可见）；
+    * q2：raw1080×2400 倒置竖版（FULL_PORTRAIT 转180°），按钮 [635,2161][860,2296]，点(747,2228) → q3；
+    * q3：raw1080×2400 横版层转270°，按钮 [265,12][400,217]，点(332,114) → q0。q0 回弹截图 `build/zenith-137-q0-cycled.png`，uiautomator 确认按钮回到「旋转画面 90°」[220,104][445,239]，**0→90→180→270→0 连续循环成立**；旋转后按钮命中正常。q2/q3 旋正图 `build/zenith-137-q2.png`/`zenith-137-q3.png`（PIL 旋正便于查看）。
+  - **紧凑横版**：q1/q3 旋正图（`build/zenith-137-q1.png`、`zenith-137-q3.png`）：星野 1280×960 占左侧全高，数据面板448×713紧排（1.35×），说明列278px，最右竖栏按钮；无顶部/底部条遮星图；#1–#5星、星对数据行、notes/footer均在界内。最终版 q1 复验与导出（见下）。
+  - **全屏导出**：最终 0.9.137-M2 在手动横置 q1 状态下点右侧栏「导出 PNG」（raw 界面bounds [264,2225][399,2389]，点(331,2307)）→ 系统保存预设 `zenith-star-cam0-session-20261222-005420-f0-fullLandscape.png` → 保存成功 2,099,694 B，拉取 `build/zenith-137-exported-fullLandscape.png` 用 PIL 验证 **2400×1080**，已从手机 Downloads 删除测试文件。
+  - 最终版安装在干净设置下完成 q0→q1 旋转、竖版标签避让截图、全屏导出验证；随后 force-stop，恢复旋转设置0/0；无新增临时会话包（005420/011848 mtime 副作用沿用 §222.3 说明，文件内容未改）。
+
+### 223.4 已知限制与下一步
+
+- 手动旋转为单按钮步进 90° 连续循环（0/90/180/270，不提供任意角度/双指缩放）；0/180°为竖版自然层、90/270°为横版自然层，切换时版式会在竖/横之间重排。旋转状态导出的是未旋转的自然版式（自然横版2400×1080或自然竖版1080×2400），不是屏幕倒置图。
+- 星对矢量天顶仅当 `truth != null`（实时可信 GNSS 真值）时计算；GNSS 不可用不显示、不伪造。其精度/支持数取决于匹配星对质量；005420 为 5/5、72.0″ 差；它是姿态审计量（星对共识姿态×GNSS真顶），不是独立定位模型，不参与位置解算/不改标定。`FieldAnalyzer` 默认关闭该附加计算以保其他流程性能，仅天顶图开启。
+- 横版compact数据面板字体比旧横版小（1.35×），但星图更大；若小屏/高DPI仍嫌小可后续加“数据字号”切换；星图左上仍保留顶部标题（portrait有悬浮按钮区，标签已避让）。
+- 未 commit/push。下一步：用户真机体验连续旋转与紧凑横版、核对星对矢量天顶紫菱形/支持数；根据反馈再定是否增加星对姿态 vs Wahba 的矢量差/更多数据字段。
+
+## 224. 0.9.138：星垂工具弹窗重排与手动评估、外参评估勾选+开始评估、ext识别验证、数据包类型筛选
+
+### 224.1 用户要求与约束
+
+- 星垂修正标签内：列表独立滚动；固定底部按钮和解算评估进度条；上方「最近200」缩进太少；切换选择范围会自动开始评估（修复），额外增加「开始评估」按钮。
+- 外参评估不识别旧版 ext（不强制修）；构造一个当前版本 ext 文件实例看能否识别。
+- 会话和解算增加数据包类型筛选：并列图标、可多重勾选。
+- 后续补充：星空外参评估也加勾选以及「开始评估」按钮。
+- 用户明确：**本轮留在本地，暂时不推送** → 未 commit / 未 push / 未发布。
+
+### 224.2 实现
+
+- **星垂工具弹窗**（`FieldScreen.kt` 1197+）：外层 `Column(fillMaxWidth().heightIn(min=400,max=610))` 不再整体滚动；顶部当前星垂/说明/数据来源/范围固定；数据来源列表独立滚动 `Box(weight(1f,fill=false).fillMaxWidth().heightIn(min=88,max=260).clip(RoundedCornerShape(6)).background(0xFF0A101A))` 内 `Column(verticalScroll)`；结果文本独立限高滚动（`heightIn(max=140.dp).verticalScroll`）；进度条（svBusy 时 `LinearProgressIndicator(fillMaxWidth)`）与底部按钮行固定在列表/结果下方，不随列表滚动。范围从与标签同行改为专属块 `Column(padding(start=14.dp))`：标签「星垂包范围（最近 N 个星光包）」独占一行；按钮行 `padding(start=8.dp)`、`spacedBy(2.dp)`、TextButton `contentPadding=6×2dp`，最近200不再贴边且全部在一行。四按钮同排：导入 JSON / **开始评估** / 自动评估并写入 / **强制写入**（缩短文案、统一 compact padding，不横向裁切）；小屏/窄弹窗仍可横向滚动兜底。
+- **取消自动评估 + 开始评估**：
+  - `LaunchedEffect(showStarVertical, svRange)` 只加载列表、默认选最新包、清 `svFit/svMsg`，设置提示 `已载入 N 个星光包；请调整勾选/范围后点「开始评估」。`；**删除 `runStarVerticalAuto(false, list.take(1))`**；打开工具和切换范围都不再自动评估。
+  - `StarVerticalTool` 新增 `evaluateOnly(context, packages): AutoResult`：重构 `autoEvaluateAndWrite` 为 `assess(context, packages, force, allowWrite)`；evaluateOnly 走 `allowWrite=false`，仍计算当前/候选评估、fit、逐包定位中位、positionReasons/安全闸，但 `canWrite=false` 不调用 `write()`；有 fit 时动作文字为「仅评估（未写入）；未通过安全闸」或「…满足安全闸，可点自动评估并写入」。原自动/强制写入走 `allowWrite=true` 保持行为。
+  - FieldScreen 新增 `runStarVerticalEvaluate(packages)` 调 evaluateOnly，显示标题/进度/结果，不写 `svMsg`（不提示已写入），不 refreshPreflight；「开始评估」按钮（FieldOk 色）调用它；「自动评估并写入」「强制写入」保持原作用。`star-vertical.json` 与 `.bak` 在仅评估路径完全不动；当前星垂实测保持 `0.06° · 垂线外参1.169°…`。
+- **范围真正按 limit 扫描**：`StarVerticalTool.starPackages` 原 `files.sortedByDescending(lastModified).take(40)` 无论选20/50/100/200最多只看40个；改为 `.take(limit.coerceAtLeast(40))`。真机「最近200」由39/40候选变为 **135 个星光包**（扫描200候选，后台IO、UI显示正在扫描星光包）；切范围仍不评估。
+- **外参评估旧 ext 可见性（根因与修复）**：`FieldScreen` `extEvalFiles` 原先 `.sortedByDescending(mtime).take(80).filter{ ext-/note EXTRINSIC }`；手机221 zip 中 `ext-cam0-session-20261221-042336.zip` 排第101位被 take(80) 截掉 → 看起来不识别旧 ext。修为 **先 filter 再 take(80)**，并对已知非外参前缀 `star-/sun-/moon-/cal-` 直接跳过（只对 ext-/无前缀旧包读 manifest），扫描更快、旧 ext 重新出现；未修改 ExtrinsicEstimator 旧曝光兼容（旧1s仍按当前规则拒绝）。当前扫描仍会收纳无前缀但 note/capture note 含 EXTRINSIC 的旧包，手机列表看到14项（含若干旧 session）。
+- **构造当前版本 ext 实例**：从旧 phone ext zip 复制并改写元数据：`build/ext-current-instance.zip`（`session_id=ext-cam0-session-20261224-041500-constructed`, `app_version=0.9.138-M2`, `note=EXTRINSIC_CALIBRATION`, `created_at_utc_ms`=构造时刻；`session.json` 的 `frames[*].exposure_ns` 与 `frames/frame_00N.json` 的 `exposure_ns` 均改为200ms、capture requested/applied exposure=200ms、capture note 标注“构造当前版本格式ext实例：仅用于识别/评估流程测试，非真实采集，不用于标定”；原始帧像素/IMU/时间/星图为旧包真实数据）。仅放 build/ 并临时 adb push 为手机 `ext-cam0-session-20261224-041500-constructed.zip`；**测试后从手机删除**，不提交/不随 APK 分发/不写入任何标定。
+  - 识别：外参评估列表同时列出 constructed 与旧 ext；点击 constructed 跑完 `ExtrinsicEstimator.estimate` → **评估结果（未写入）：6.276° · 5帧对 · 与当前映射差6.71°**（标定完成：外参修正6.28°、5帧对、中位转动42.3°、剔除晃动帧0）；不写 active/profile。
+  - 旧 ext 也被识别；点它（选择旧版本1s帧元数据）得到「评估未通过：曝光过长（8帧，最大1000ms）：手眼标定必须用0.1–0.25s短曝光；已拒绝自动写入」；符合当前算法门限，不改旧格式。
+- **星空外参评估弹窗也改为勾选+开始评估**：State `extEvalSelected:Set<String>`；载入完成默认选第一个（`extEvalFiles.take(1)`），点击整行仅切换 Checkbox（`enabled=!extEvalBusy`），不立即评估；显示 `已选 n/总数`、「全选/全不选」。列表独立滚动（`weight(1f,fill=false).heightIn(88..250).verticalScroll`）；顶部消息/结果 `heightIn(max=160.dp).verticalScroll`；`extEvalBusy` 时 `LinearProgressIndicator` 固定在小列表下方；底部「开始评估」按钮固定，新增 `runExtrinsicEval(files)` 对全部已选包逐个 `BundleReader+ExtrinsicEstimator.estimate`，每项显示 `${f.name}\n评估结果（未写入）：…` 或 `评估未通过…`/`评估异常…`，多包用空行分隔；全程不写 active、不自动评估（点选行/打开列表均不评估）。失败/异常也逐包展示不崩。
+- **会话/解算类型筛选**（新 `ui/PackageTypeFilter.kt`）：`PackageTypeOption(key,glyph,label,color)` + `PACKAGE_TYPE_OPTIONS`：star=★星光(金黄)、sun=☀太阳(橙)、moon=☾月亮(浅蓝)、ext=⚙外参(紫)、cal=▦标定(绿)、legacy=○旧版(灰)；`PACKAGE_TYPE_KEYS` 默认全选。`PackageTypeFilterRow(selected,onToggle,onSelectAll,modifier)`：`Row(horizontalScroll)`，每片 44dp（最终调窄，6片+间距+全选在结果卡片内也完整可见）/带选中色背景+边框+小方框多选指示+glyph+short label，尾部「全选」clickable；点击切换多重勾选。`packageTypeLabel(kind)` helper。
+  - `SessionsScreen`：标题栏下加筛选行；状态 `selectedKinds=PACKAGE_TYPE_KEYS`, `kindMap`；`LaunchedEffect(files)` 后台 `withContext(IO){files.associate{name to SessionJointAnalyzer.kindOf(it)}}` 补全旧包类型（新前缀即时可用）；`filteredFiles=remember(files,selectedKinds,kindMap)`；标题计数筛选时 `shown/total 个包`；空选择/筛选无匹配给提示；LazyColumn用filteredFiles；改名/刷新后 files 变更重新计算 kindMap。
+  - `ResultsScreen`：采集包卡片顶部加筛选行；`filteredPkgs=remember(pkgs,selectedKinds){pkgs.filter{it.kind in selectedKinds}}`；标题「采集包（筛选 n/total）」；「展开全部（filtered size）」；列表取 `filteredPkgs.take(...)`；空提示；不改变已勾选集合（已勾选卡片仍显示所有已选包，筛选仅影响选择列表显示）。两页均默认全选、取消某一类型即隐藏、可继续多选、点「全选」恢复。
+- 文档：HomeScreen 新增「星垂修正工具怎么用（0.9.138）」「星空外参评估怎么用（0.9.138）」，更新首次使用/现场采集步骤的会话类型筛选、结果页步骤1的类型筛选；README 功能 bullets、§12.3、§13 函数表、THIRD-PARTY 0.9.138 原创说明；docs/function-index.md 重生成 **998** 符号（旧991）。
+
+### 224.3 测试、构建与真机验证
+
+- 默认全套回归：**83 suites / 176 tests，0 failed / 0 errors / 0 skipped**（4m15s，日志 `build/full-tests-138-final.log`）；`ZenithErrorModelTest` 仍9/9；最终 `assembleRelease --rerun-tasks` 成功（`build/assemble-release-138-final.log`）。
+- 最终 release：`app/build/outputs/apk/release/starpos-0.9.138-M2-release.apk`（复制 `release/`），版本 **0.9.138-M2 / versionCode 190**，**59,531,495 B**，SHA-256 `970112465350161E2BD94CC7B6699DACA5BB5D0BE77F484B1FF81196E5B049DC`；release 证书 SHA-256 `25f9130186c8ace5f790c8e161cbdc34a681e0b7cdace62d347c31344e5f012a` 与手机一致；`adb install -r` 成功保留数据/标定，`dumpsys package` 确认 versionCode=190/versionName=0.9.138-M2；`release/SHA256SUMS.txt` 追加0.9.138。
+- 真机 QA（先安装 draft 0.9.138，再安装 final；测试后已 force-stop，旋转设置0/0，未改星垂/外参/零偏）：
+  - **星垂弹窗初始不自动评估**：打开后显示 `数据来源（1/20）`、`已载入 20 个星光包；请调整勾选/范围后点「开始评估」。`；无「正在自动评估/正在评估星垂」文本，logcat无相关评估；按钮「开始评估」[394..504]、自动/强制都在底部可见；截图 `build/sv-138-open.png`（首版按钮强制写入被裁）→ 最终按钮文案缩短/紧凑padding后 `build/sv-138-open2.png` 中 导入JSON/开始评估/自动评估并写入/强制写入 四按钮全显示（x173..841 in dialog to922）。
+  - **切范围不自动评估 + 范围生效**：draft首版 tap最近200 → `数据来源（1/39）`、`已载入39个星光包…`、无评估；修正 starPackages 后 draft2 tap最近200 → 等待扫描后 `数据来源（1/135）`、`已载入135个星光包…`，无自动评估结果；截图 `build/sv-138-range200b.png`。范围行缩进明显（标签x197、按钮x266起，最近200 x766..852，不贴边）。
+  - **列表独立滚动/底部固定**：在列表区 swipe 540,1650→540,1150，可见包从 `star-cam0-…005420…` 一带变成 `…024904 / 024841 / 024813 …` 中段，而「导入 JSON/开始评估/自动评估并写入/强制写入」bounds 保持 [192,1936]…[832,1936] 不变，底部「关闭」不动；截图 `build/sv-138-result.png`。结果文本区域限高滚动，底部仍固定。
+  - **开始评估仅评估不写入**：选择1个旧包（session-20261119-011848）tap 开始评估 → busy 文本「正在评估星垂（仅评估，不写入）…」+ 底部进度条（`build/sv-138-busy.png`）；等待完成显示：包1·帧6·会话1；使用当前星垂0.06°→中位11.2km/均值10.0km；使用数据包评估星垂0.24°→中位5.3km/均值5.7km（星图天顶RMS0.06°/修正前0.10°）；安全闸：帧数不足(5<8)、会话不足(1<2)；**动作：仅评估（未写入）；未通过安全闸**（`build/sv-138-result.png`）。弹窗顶部当前星垂仍为 `0.06° · 垂线外参1.169°…`，无 `svMsg` 已写入提示，未触 refreshPreflight；未写 star-vertical/未产生 .bak（仅评估路径不调用 write）。
+  - **旧 ext 可见性**：修前手机221 zip 中旧 ext 按mtime排第101位，被 take(80) 排除；修后 draft（先过滤再take80）打开外参评估列表等待扫描完成（首版约20s，后加非外参前缀跳过）列出 `ext-cam0-session-20261221-042336.zip` 及构造实例；最终版移除 constructed 后旧 ext 仍在列表（draft `build/ext-138-list2.png`/`ext-138-list.png`，窗口 dump `window-138-extlist3.json`）。
+  - **当前版本 ext 实例识别/评估**：constructed 出现在列表；点击 → 初因只改 session.json 帧元数据仍读出1000ms被拒，补改 `frames/frame_00N.json` exposure=200ms后重推再点 → `评估结果（未写入）：6.276° · 5帧对 · 与当前映射差6.71°`、`标定完成：外参修正6.28°（5帧对，帧间中位转动42.3°，剔除晃动帧0）`；未写 active/profile。截图 `build/ext-138-result2.png`。构造实例仅build目录保留（`build/ext-current-instance.zip`），手机临时包已删除。
+  - **外参评估勾选+开始评估**：draft2 打开 → `已选 1/14`、全选、构造+旧ext行复选框；点旧ext行 → `已选 2/14`，消息仍初始、未开始评估（uiautomator无正在评估，logcat清空后无评估）；截图 `build/ext-138-selected2.png`；点底部「开始评估」→ 结果汇总两包：constructed 6.276°/5帧对/6.71°未写入；旧ext 未通过：曝光过长（8帧，最大1000ms）已拒绝自动写入（`build/ext-138-result3.png`、`window-138-extresloop.json`）。列表独立滚动（14项，前2可选、其余旧ext可见）；底部开始评估固定。
+  - **类型筛选**：最终版会话页顶部并列6图标瓦片（★/☀/☾/⚙/▦/○+标签，选中色/边框/小方框、全选可见）；取消星光 → 标题 `135/222 个包`，列表无 star-cam（含 ext-cam、session旧包、moon等），`build/filters-138-sessions-nostar.png`；全选时截图 `build/filters-138-sessions-all.png`（首版48dp瓦片）和最终版 `build/filters-138-final-sessions.png`（44dp瓦片、全选bounds [808,306][943,441] 完整）。结果页筛选卡片：`采集包（筛选 221/221）`，6瓦片+「全选」完整可见（最终版 bounds [847,1419][982,1533]；首版截图 `build/filters-138-results.png`，最终 `build/filters-138-final-results.png`）；默认全选、不改变已选集合。
+
+### 224.4 备注/已知限制
+
+- 本轮按用户要求**全部留在本地，不 commit/push/发布**；release APK 复制在本地 `release/` 并更新本地 `SHA256SUMS.txt`。
+- 星垂「开始评估」只评估不写入；需要写入必须显式点「自动评估并写入」或「强制写入」并确认。安全闸文字/逐包结果可能较长，在弹窗结果区独立限高滚动查看；开/切范围不再自动扫描评估（扫描列表本身仍会在后台进行）。
+- 外参评估列表默认选第一个 ext，可多选；点击行只切勾选；结果可能包含旧包拒绝原因；不写 active。旧 ext（1s曝光）仍会被当前 ExtrinsicEstimator 拒绝（按设计保留旧格式不修）；构造 current 实例为元数据改写的测试包，不代表真实新采集，不能用于标定。手机旧 `ext-cam0-session-20261221-042336.zip` 仍在；constructed 已删。
+- 会话页旧包类型需后台读manifest补全，初始短暂按文件名判定（无前缀旧包暂归 legacy）；结果页类型化在后台刷新后更新；类型筛选状态为页面内 remember，退出页面即恢复全选。全选瓦片横向排布在窄屏仍可横向滚动兜底。
+- 既有副作用沿用 §222.3：005420/session-011848 mtime 被 touch 过无法由 shell 恢复，文件内容未改。
+
+## 225. 0.9.139：对准辅助实时响应系统GPS/可折叠，GNSS可信自动对时与手动对时（不可信安全闸）
+
+### 225.1 用户要求与约束
+
+- 对准辅助下的信息实时响应系统GPS状态：即时关闭或不可用时给出相互角距；开启可用时给出方位参考。
+- 对准辅助变更为可折叠类型；标签默认展开；用稍微大一点的标签折叠图标。
+- 对时功能增加GNSS可信自动对时与手动对时，设不可信安全闸。
+- 修改只留本地，暂不推送。
+
+### 225.2 实现
+
+- **对准辅助可折叠**（`FieldScreen.kt`）：新增 `var aimAssistExpanded by remember { mutableStateOf(true) }`；Card 内顶部改为可点击 Row：左侧折叠图标 `▼`（展开）/`▶`（折叠）字号 **18sp**（标题12sp，图标稍大），标题「对准辅助（磁罗盘 · 粗对准）」，右侧小字“点击折叠/点击展开”；点击整行切换。`if (aimAssistExpanded) { ...原内容... }`，折叠后只保留标签，水镜辅助/肉眼星数/说明等全部隐藏；默认 true 展开。
+- **信息按系统GPS实时切换**（`FieldSessionController.kt`）：
+  - State 新增 `aimGpsAvailable: Boolean=false`。
+  - `startAimMonitor` 循环由固定2s改为每 **500ms** 检查 `gnssRecorder.providerEnabled && gnssRecorder.bestLive(15_000L)?.provider?.startsWith("gps")==true`；availability 变化立即 `updateAim`，否则每4个tick(≈2s)周期刷新。
+  - `updateAim` 不再使用无条件的 `bestLive()`（原来可能用 network fix）；改为 `providerOn=gnssRecorder.providerEnabled`，`fix=bestLive(15_000L)?.takeIf{providerOn && provider.startsWith("gps")}`；fix 仅当系统GPS开启且实时gps来源、≤15s；网络/旧位置/过期不算“可用”。高度/方位/mirror marks 仍只用该 fix。
+  - `aimNote`：fix!=null → “GNSS 定位：lat, lon（±m），方位/高度参考可用”；!providerOn → “系统GPS已关闭：无法给出方位参考；以下为候选天体相互角距（只依赖赤经/赤纬/时间，不依赖位置）”；providerOn但无可用fix → “GPS已开启但暂无可用实时GPS定位（需新鲜/精度/卫星/完整性通过）：无法给出方位参考；以下为候选天体相互角距（不依赖位置）”。
+  - 无fix时 `aimPairs` 仍由月亮/金木火土/太阳的赤经赤纬计算两两角距（“相互角距：A + B = X°（视场对角）← 理论上可同框/角距过大”）；`aimBodies` 为候选天体名单（高度/方位未知）。
+  - `FieldScreen` UI：`state.aimGpsAvailable==true` 显示标题「方位参考（GPS已开启且可用）」+磁罗盘方位/真方位/俯仰/罗盘精度、GNSS定位说明、各天体高度/方位，并附「相互角距 / 同框参考」；false 显示「GPS已关闭 / 不可用 → 相互角距参考（不依赖位置）」+aimNote+aimPairs+候选天体，不再显示方位/俯仰参考行。肉眼可见星数/水镜辅助保留在展开区。
+- **GNSS时间可信安全闸**：
+  - 新 `core/GnssTimeTrustGate.kt` 纯逻辑 `evaluate(permissionGranted,gpsSwitchEnabled,provider,ageMs,accuracyM,satellitesUsed,integrityLevel,utcMs,maxAgeMs=15s,minSatellites=4,maxAccuracyM=50)`：必须已授权、GPS开关开启、provider以gps开头且不含last-known、age∈[0,15s]、accuracy有限且0..50m、卫星≥4、完整性level=="OK"、UTC≥2020-01-01；任一不满足 trusted=false+中文原因（权限/系统GPS已关闭/没有GPS实时定位/不新鲜/完整性未通过/卫星不足/精度不满足/UTC无效）。网络定位/最后已知位置绝不当作GNSS可信时间。
+  - `GnssRecorder` 新增 `TimeSample(utcMs,elapsedRealtimeMs,ageSec,satellitesUsed,accuracyM)`、`TimeTrust(trusted,reason,sample)`、`trustedTimeSample(maxAgeMs=15s)`：取 `liveFixes.lastOrNull{provider.startsWith("gps")}` + integrity()，过安全闸；不读 lastKnown/network。
+- **ClockMonitor 扩展**（`core/Clock.kt`）：`recordSync(offsetMs, source="ntp", baseUncertaintyMs=5.0)` 新增写入来源code(1 ntp/2 gnss/3 manual)与基础不确定度（double字符串）；默认参数保持原NTP行为。`ClockStatus` 末尾新增 `lastSyncSource:String?=null`；status读取 `K_SYNC_BASE_UNCERTAINTY_MS` 替代固定5ms基数（旧记录缺省5ms），继续叠加skew/drift/networkBonus；旧记录来源null。GNSS基准约100–400ms、手动750ms，避免把非NTP来源当5ms高精度。NTP/auto NTP calls unchanged default.
+- **HomeScreen 对时功能**：
+  - 保存prefs `auto_gnss_time`（默认true）；Settings→高级新增 ToggleRow「GNSS 可信自动对时」，副标题说明安全闸/自动条件。
+  - HomeScreen 创建独立 `gnssTimeRecorder=remember{GnssRecorder(context)}`、state `gnssTimeTrust`；`statusActive=expanded==STATUS`，DisposableEffect 仅状态聚合打开时 `start()`、关闭/离屏 `stop()`；LaunchedEffect(statusActive) 每1s `withContext(IO){trustedTimeSample()}` 更新 UI，若 `trust.trusted && sample!=null && clock.stale && prefs.getBoolean("auto_gnss_time",true)` 且本次激活尚未自动同步过 → `applyGnssTimeTrust(trust, automatic=true)`。
+  - `applyGnssTimeTrust`：trueUtcNow=sample.utcMs+(SystemClock.elapsedRealtime()-sample.elapsedRealtimeMs)；offset=trueUtcNow-System.currentTimeMillis()；base=100+ageSec*20 (age钳0..30→100..700ms)；`clockMonitor.recordSync(offset,"gnss",base)`；更新clock/syncMsg。“GNSS可信自动对时成功：GPS n颗·偏差x ms·基础不确定度±y ms”。
+  - `doGnssSync`：立即重新 `trustedTimeSample()`；trusted才 record，否则 syncMsg「GNSS对时被安全闸拒绝：reason」；Button `SmallAction("GNSS对时", enabled=gt.trusted)` 不可信时置灰不可点，同时状态行显示不可信原因。
+  - `doManualSync(targetMs)`：offset=target-System.currentTimeMillis()；`recordSync(offset,"manual",750.0)`；syncMsg「手动对时成功：UTC …（用户确认；基础不确定度 ±750 ms）」。
+  - StatusContent：顶部“校时”改「NTP校时」（原SNTP `doSync` 保留）；无论是否可信都显示 `StatusRow("GNSS对时", "可信：GPS n颗·龄期fs·±am；可自动/一键GNSS对时" 或 "不可信安全闸：原因", trusted)`，显示自动GNSS对时开/关与安全闸规则；按钮行 `SmallAction("GNSS对时",...enabled=trusted)` `SmallAction("手动对时",...)`（`SmallAction` 新增 enabled参数默认true，保留原调用）。
+  - 手动对时 AlertDialog：说明只保存App UTC偏移不修改系统时间、无外部可信源按±750ms；`OutlinedTextField` 默认 `formatUtcMillis(System.currentTimeMillis())`（UTC yyyy-MM-dd HH:mm:ss）；`parseUtcMillis` 严格校验格式/2020–2100范围，非法显示错误；确认调用 `onManualSync`；取消关闭。顶部NTP自动逻辑保留。
+- 文档：HomeScreen 使用说明新增「对准辅助怎么用（0.9.139）」「对时怎么用（0.9.139）」，首次使用step2更新；README 功能bullet、§12.3、§13函数表、THIRD-PARTY 0.9.139；docs/function-index.md 重生成 **1008** 符号（旧998）。
+
+### 225.3 测试、构建与真机验证
+
+- 新增 `GnssTimeTrustTest` 5 tests（健康live gps可信；network/last-known拒绝；GPS开关关/无权限拒绝；过期/低精度/卫星不足拒绝；完整性非OK各level/无效UTC拒绝）；`ClockSyncSourceTest` 4 tests（gnss来源+基数；manual来源+750ms；默认NTP保持5ms/ntp；从未同步source null）。默认全套：**85 suites / 185 tests，0 failed / 0 errors / 0 skipped**（3m35s，日志 `build/full-tests-139.log`）；最终 `assembleRelease --rerun-tasks` 成功（`build/assemble-release-139-final.log`）。
+- 最终 release：`app/build/outputs/apk/release/starpos-0.9.139-M2-release.apk`（复制 `release/`），版本 **0.9.139-M2 / versionCode 191**，**59,580,647 B**，SHA-256 `435F800A0E686A6ACD71ED3333C67E8C1FAC2372203D5FC459B7A3687A061802`；证书指纹 `25f9130186c8ace5f790c8e161cbdc34a681e0b7cdace62d347c31344e5f012a` 与手机一致；`adb install -r` 成功保留数据/标定；`dumpsys package`确认 code191/0.9.139-M2；`release/SHA256SUMS.txt` 追加。
+- 真机QA（draft安装验证行为；final安装后smoke-check同一UI与NTP恢复；测试后force-stop）：
+  - **对准辅助默认展开**：相机页初始显示 `对准辅助（磁罗盘 · 粗对准）`、`点击折叠`、`GPS已关闭 / 不可用 → 相互角距参考（不依赖位置）`（当时系统位置虽enabled但无GPS fix，aimNote具体为「GPS已开启但暂无可用实时GPS定位…」），四条 `★ 相互角距：木星+火星=11.9°（视场对角82°）←理论上可同框` 等和 `候选天体：月亮、金星、木星、火星、土星、太阳（高度/方位未知）`；截图 `build/aim-139-gps-on-initial.png`。顶部折叠图标字号18sp（标题12sp）在截图中明显稍大。
+  - **折叠/展开**：点标签行(500,585) → uiautomator 仅见 `对准辅助（磁罗盘 · 粗对准）`/`点击展开`，无任何aim info/水镜行；截图 `build/aim-139-collapsed.png`；再点恢复展开。
+  - **实时响应系统GPS开关**：`adb shell cmd location set-location-enabled false` 后约1–2s内文字从“GPS已开启但暂无…”变为「系统GPS已关闭：无法给出方位参考；以下为候选天体相互角距（只依赖赤经/赤纬/时间，不依赖位置）」，仍显示相互角距（`build/aim-139-off.png`）；`set-location-enabled true` 后1–3s变为「GPS已开启但暂无可用实时GPS定位（需新鲜/精度/卫星/完整性通过）…」，仍给角距（`build/aim-139-on.png`）。最终 `cmd location is-location-enabled=true`、`location_mode=3` 恢复原状。
+  - **未在真机捕获方位参考态说明**：本机室内无 GPS fix（仅 network 定位，卫星0），所以 `aimGpsAvailable` 保持 false；UI 显示“相互角距”符合不可用分支。trusted/GPS可用时分支（`aimGpsAvailable=true`）复用原磁罗盘方位/俯仰/天体高度方位代码，编译通过；由纯逻辑/代码审查覆盖，未能在本机室内实拍。GNSS对时安全闸同样因无GPS fix在此机呈现不可信并禁用按钮，真机只验证不可信拒绝显示；健康路径由 GnssTimeTrustTest/ClockSyncSourceTest 覆盖。
+  - **状态聚合对时UI/手动对时**：Home→状态聚合展开后自动NTP成功：`对时成功（ntp.aliyun.com）：偏差-583 ms，往返232 ms`，时钟 `脱网0.0小时 · ±5 ms`；`GNSS对时`行显示 `不可信安全闸：没有GPS实时定位（网络定位/旧位置不算）`；`GNSS可信自动对时：开（…）`；按钮行 `GNSS对时`（enabled=false）+`手动对时`；截图 `build/time-139-status.png`。点「手动对时」→ AlertDialog 标题「手动对时（UTC）」；默认输入 `2026-12-23 21:15:49`（当前系统墙钟UTC）；说明只保存App偏移不修改系统时间/±750ms；点「确认手动对时」→ 状态变为 `脱网0.0小时 · ±750 ms`、`手动对时成功：UTC 2026-12-23 21:15:49（用户确认；基础不确定度 ±750 ms）`（`build/time-139-manual-dialog.png`、`build/time-139-manual-done.png`）。最终版重新点「NTP校时」恢复 `脱网0.0小时 · ±5 ms`/`对时成功（ntp.aliyun.com）：偏差-624 ms，往返121 ms`；无临时文件，`constructed`包0。
+- 备注：GNSS自动对时仅在时钟 stale、auto_gnss_time=true 且安全闸通过时触发，避免在NTP刚成功的健康状态下用较低精度GNSS覆盖5ms NTP；一键GNSS对时由用户显式触发。手动对时初始默认填当前系统墙钟（UTC），用户需核对输入；基础不确定度±750ms、不修改系统时间。未 commit/push/发布（用户要求只留本地）。
+
+### 225.4 已知限制
+
+- 真机室内无GPS实时定位，无法真机实测“GPS开启且可用→方位参考/可信GNSS自动对时”的成功路径；健康判断纯逻辑单测通过，真机验证了GPS开关OFF/ON即时文本切换、无fix不可信安全闸、手动对时与NTP恢复。到室外/GPS可用环境可复验方位参考、GNSS可信对时成功提示与基础不确定度。
+- GNSS时间来自 Android Location.getTime（实时GPS Fix回调时刻）并按单调时钟外推；基础不确定度取100+龄期×20ms（最高约700ms），比NTP5ms宽松；仅用于本App UTC偏移，不改系统时间。完整性判据沿用 GnssRecorder.integrity（satellitesUsed/精度/跳变/C·N0等，level必须OK）。
+- 手动对时不是可信外部源，仅由用户明确确认并记录 source=manual/base750ms；不可信GNSS不会自动/一键用于对时，但用户仍可手动输入UTC（界面有说明）。
+- 真机测试中手动对时曾临时覆盖本App时钟偏移（±750ms），已用NTP恢复±5ms；未改系统时间/标定数据；系统位置最终enabled=true/mode=3，旋转设置0/0。
+
+## 226. 0.9.139 文档：UI 界面与内容信息风格卡
+
+- 新增 `docs/ui-style-card.md`（约 580 行/30KB）：以 0.9.139-M2 源码、Theme.kt、README/PROGRESS §119–§225 与近期真机截图为依据，整理品牌风格定位、默认/夜视/色觉辅助色彩 token、数据包类型色、天顶可视化色义、字号/数字格式、间距圆角、组件模式库、五个主 Tab + 天顶/弹窗的页面地图与信息层级、内容 voice/统一术语/句式模板/安全可信文案/正反例、高频修改热区（天顶图、采集预览/参数、对准辅助、星垂/外参弹窗、标定入口、结果页、会话页、设置高级、首页状态聚合、主题色、术语文案）及原因/基线/维护建议、检查清单、源码与截图索引。
+- 配套截图 12 张置于 `docs/ui-style/`（0.9.139 当前首页/设置/对准辅助展开与折叠/状态聚合对时/手动对时弹窗；0.9.138 会话与结果筛选/星垂弹窗/外参勾选；0.9.137 天顶竖横全屏）；README §8 文档索引已加风格卡链接，并同步文档索引里两处过时的符号数 916→1008。
+- 本次仅文档/截图整理，不改 App 代码、不重新构建/安装；版本仍为 0.9.139-M2（code191），未 commit/push。
+
+## 227. 隐私清理：docs/ui 与 docs/ui-style 移出 Git，重写本地历史
+
+### 227.1 操作与结果（仅本地；未推送）
+
+- 用户指出 `docs/ui`（已跟踪39张真机截图，约10MB）与 `docs/ui-style`（0.9.139新增12张，约5MB）含隐私信息，要求从 Git 移除并询问历史版本能否删除。
+- **本地历史已重写清理**：`git filter-branch --force --index-filter "git rm -r --cached --ignore-unmatch docs/ui docs/ui-style" --tag-name-filter cat -- --all`，覆盖 `main`、`opensource-prep`、远端跟踪引用（重写为本地上游新哈希）和全部9个版本 tag；`refs/original` 已删除，reflog 已全部过期，`git gc --prune=now --aggressive` 已清理旧对象（当前 pack 766 objects、84.02 MiB，0 loose）。
+- 主分支历史已改写：旧 `main` `4aa0f631…` → 重写后旧基线 `ebc0f14d83e7f9122b8f12707fdc196990c8d18f`（同提交内容但所有提交SHA/tag已变）；`opensource-prep` 旧 `11c69718…` → `1cc3c67ac08907b3ef9bf9295ae58d91582087c7`。旧 `4aa0f631…` 与临时提交 `b96b2004…` 在本地对象库中已不存在（`git cat-file -e` 均失败）；`git rev-list --objects --all` / `git log --all -- docs/ui docs/ui-style` 命中0；`git fsck --full --unreachable` 无输出。
+- 当前本地工作区有0.9.135–0.9.139大量未提交改动：先用临时提交 `TEMP: preserve 0.9.135-0.9.139 local work during UI screenshot history purge` 保全，filter-branch 后 `git reset --mixed HEAD^` 恢复为未提交状态（重写前19个已跟踪文件修改全部保留；原未跟踪代码/文档保留；docs/ui-style另移出仓库并按忽略仅本机留存；未见内容丢失）；临时提交及其对象已随gc清除。未创建正式提交/未push。
+- `docs/ui/`（39文件）与 `docs/ui-style/`（12文件）已移出仓库目录后，从私有备份复制回本机工作区；`.gitignore` 添加 `docs/ui/`、`docs/ui-style/`，`git check-ignore`确认忽略、`git ls-files`确认0跟踪。README §8 文档索引、风格卡头部/截图索引已注明：**仅本机留存、不纳入Git/不随源码分发**；风格卡图片链接仅本机可显示。
+
+### 227.2 私有备份（含敏感截图/旧历史，位于仓库外，不纳入Git）
+
+- 目录：`D:\Documents\deepseek-harness\default-workspace\.private\starpos-ui-private-backup-20261224-053847\`（`docs-ui/` 39张 + `docs-ui-style/` 12张）。
+- 重写前完整 Git bundle：`D:\Documents\deepseek-harness\default-workspace\.private\star-positioning-before-ui-purge-20261224-053847.bundle`（112MB，含旧历史与截图；已 `git bundle verify` 通过）；记录文件 `.private\starpos-ui-purge-latest.txt`。备份仍含敏感画面，仅用于回滚，确认无需回滚后可手动删除；不要复制进仓库或公开发布。
+
+### 227.3 远端与后续（尚未执行）
+
+- **GitHub `origin`（GoldenPants2011/star-positioning）当前仍是旧历史**：本轮遵守“只留本地，不推送”，未 force-push。要真正从远端仓库删除旧截图历史，需先确认后执行。注意 filter-branch 同时改写了本地的 `refs/remotes/origin/main`，因此普通 `--force-with-lease` 会拿错误期望值而失败；应先确认远端 main 仍是旧哈希 `4aa0f631a6e27e2ed9a1c4c867666f530c01bf35`，再用显式期望值强推：`git push --force-with-lease=refs/heads/main:4aa0f631a6e27e2ed9a1c4c867666f530c01bf35 origin main`（或确认无人协作后 `git push --force origin main`），并将9个重写后的 tag 逐个 `git push --force origin refs/tags/v0.9.88-M2 ...`（或 `git push --force --tags origin`）；`opensource-prep` 旧远端已gone，如需保留可另行推送。**在强推完成前不要 `git fetch origin`**，否则会把远端旧历史对象/引用重新拉回本地。强推后旧协作克隆需重新克隆/重置，且 GitHub 可能短期缓存不可达提交/PR引用；若仓库曾公开，截图应视为已暴露，需清理任何其他副本/缓存，必要时联系平台彻底清理。未做任何远端操作。
+- 其他未跟踪的 `docs/diagnostics/`、`docs/reviews/` 仍含真机星图/审计数据（当前未被Git跟踪，临时保全提交已不可达并被gc清除；如需提交请先脱敏/或加入忽略）。`docs/ui-style-card.md` 本身不含截图文件但文字/例子仍按文档记录保留；是否把该文档纳入后续提交由用户决定。
+
+## 228. 0.9.139 文档/Review：时序图章节 ①–⑥ 改为单步数值工作流（2026-12-24）
+
+- 需求：Review 可视化时序章节的 ①–⑥ 用工作流方式：一边呈现代码、相关调用、函数、公式、数据，一边给出具体计算数值；每步输出传给下一步作为输入，逐一单步直至最终输出。
+- **生产数值链重算（仅诊断，不改生产）**：临时 JUnit（`TempWorkflowTraceDumpTest`，已删除）用当前 0.9.139 工作区生产 `FieldAnalyzer.analyze(r, Fixtures.catalog, ext, sv, accelBiasOverride=bias)` 对 4 个含逐星诊断的取证帧 005013/005334/005357/005846 重算；ext=`docs/diagnostics/plumb-144209-candidate.json`（1.168870°）、sv=`plumb-144209-sv-candidate.json`（0.056743°）、bias 来自包 manifest/fallback；同时调用 `FieldAnalyzer.gravityAt`（无/有 ext）与 `StarVertical.correctUp`，导出 ①–⑥ 中间数值到 `docs/reviews/20261222-zenith-fix/data/workflow_traces.json`（14,502 B，包含 exposure/imu/gravity/sky/star（逐星 matches、R_icrs、RMS、阈值）/zenith（P矩阵、R_tod、upStar、upModel、zenithTod、θ）/fix（lat/lon、ΔN/ΔE、椭圆、warning））。P1 `halfDriftDeg`/零SV θ 与 P3 抽检由生成器按帧名从现有诊断 CSV/表注入并注明来源。
+- **4 个取证帧当前链最终输出**（对 GNSS 真值误差；真值只作误差审计，不进入姿态/定位输入）：005013 → lat 30.76441413°, lon 120.76823800°, 误差 8.0568 km（θ 零星垂0.1209°→星垂后0.0725°）；005334 → 30.84921015/120.83999764, 12.5889 km（0.1579→0.1132°）；005357 → 30.81915018/120.69737209, 1.4823 km（0.0352→0.0133°）；005846 → 31.11220972/120.69748827, 32.6252 km（0.2703→0.2934°）。005013/005357 生产星解如实显示“自动阈值阶梯：默认7.0σ未解出，改用4.0σ”；005334/005846 无此 warning；P3 抽检RMS：005013 56.9→56.7″、005334 77.7→77.8″、005357 104.3→104.9″、005846 97.1→97.1″；与生产 trace 的 epoch propagated RMS 56.712/77.828/104.923/97.076″一致。
+- **Review 生成器改造**：`tools/make_zenith_review.py` 读取并注入 `workflow_traces.json`（替换 `__WORKFLOW__`）与新增 `tools/zenith_workflow.js`（替换 `__WORKFLOW_JS__`）；manifest 增加数据源说明与 review 描述；原 §1 并列节点替换为工作流。重生成 `docs/reviews/20261222-zenith-fix/index.html`（89,649 B，自包含，无外部依赖；header自动读取当前0.9.139-M2/191与release APK SHA `435F800A…61802`）。
+- **①–⑥单步工作流 UI**（保留21帧时间轴总览，新增独立工作流面板）：
+  - 取证帧选择（005013/005334/005357/005846，默认005013）；一次「下一步 ▶」只推进一个阶段；未来节点锁定；已完成节点可点击回看；◀ 上一步/重置/自动播放（2.6s/步，可暂停）；切取证帧重置到①并同步时间轴；
+  - 每步固定展示：IN（上一步输出/原始数据，含具体上游值）→生产代码（文件:行号+片段）→相关调用/函数 → 公式 → 本步代入数值与演算 → OUT 卡片（传给下一步的输入）；终态显示最终定位+误差+4帧汇总；未推进步骤不提前显示其数值；
+  - ① 曝光窗口/UTC中点（500ms；stored-calc=0.000ms；UTC不确定度±4137ms如实显示）；② IMU±0.75s中点窗+陀螺补偿（692/693样本、mean|ω|、曝光∫|ω|dt、理论半曝光、σ、半窗漂移、upCam base/ext）；③ 自行传播（epochJd≈2461396.202…、Δt_yr=26.971、首星方向、P3 RMS/θ对比）；④ 检测/匹配/Wahba（R_icrs矩阵、matched/RMS/attitudeσ、前5匹配星像素/星等/残差表、阈值阶梯warning）；⑤ 岁差/章动→TOD（P矩阵、R_tod、det/正交检查、upTruthTod→upStarCam，注明GNSS真值仅审计）；⑥ 星垂+PositionSolver（ext/dt、upModelCam、θ零/后对比、z_TOD、RA/Dec/GAST→lon、fix、ΔN/ΔE、误差椭圆、GNSS对照，注明真值不进解算）。
+- **验证**：`node --check tools/zenith_workflow.js`通过；Python `py_compile`通过；Edge headless（file:// 本地打开，1500×1300 + 390×900移动模拟）经CDP实测：6节点，初始已推进1/6、5个未来节点锁定，逐次Next到6/6，final显示005013 lat/lon/8.06km；无JS异常/undefined/NaN；Prev回到5/6且下一步可用、Reset回1/6、自动播放3s后到2/6、切005334自动重置并同步时间轴；4个取证帧遍历①–⑥全部通过一致性检查且final固定输出；窄屏页面scrollWidth=innerWidth无整页横向溢出；截图 `build/workflow-step1/2/4/6.png`、`workflow-mobile.png`（临时验证产物）。无生产代码/配置/诊断数据修改，版本仍0.9.139-M2未推送。
+- 文档：`docs/reviews/20261222-zenith-fix/README.md`（内容/口径/重生成与校验）与主 README（可视化 Review 条目、目录说明）已同步。Review pack 在本地 `docs/reviews/`（本轮未纳入Git跟踪）。
+
+## 229. Review 工作流概念同色/同标签（2026-12-24）
+
+- 用户要求：输入、代码、相关调用/函数/数据来源、公式、数值与演算，在单步内属于同一个过程/概念等价的条目，在信息末尾加同样标签或同色。
+- 在 `tools/zenith_workflow.js` 增加全局概念字典 `CONCEPTS`（编号、短标签、颜色、说明）+ `tagsHtml/tagColor` 渲染：同一概念在输入 chip、代码块下“代码涉及”签、调用/函数 chip 末尾、每条公式末尾、每条演算行末尾、OUT KPI 标题/边框均使用相同色签；每步顶部新增「本步概念索引」图例（同色同签=同一概念/量，跨步承接保留上游签）。
+  - ①：`①E 曝光窗口`（蓝）、`①T t_mid`（琥珀）、`①U UTC不确定度`（粉）；②：承接`①T t_mid`/`①E` + `②W 窗口/陀螺积分`（琥珀）、`②G upCam/σ_grav`（绿）；③：`①T`→`③E epochJd/自行传播`（琥珀）、`③P P3抽检RMS/θ`（紫）；④：承接`③E`/`②G` + `④M 检测/匹配/RMS`（紫）、`④R R_icrs`（蓝）、`④W 阈值阶梯`（粉）；⑤：承接`④R` + `⑤T jdTt/GAST`（琥珀）、`⑤P P/N/R_tod`（蓝）、`⑤S upStarCam`（粉）；⑥：承接`②G`/`⑤P`/`⑤S` + `⑥V 星垂/upModel`（绿）、`⑥T 模型天顶θ`（粉）、`⑥P z_TOD/fix`（蓝）、`⑥R GNSS误差审计`（青）；本帧warning带`④W`签。
+  - 标签以行内小胶囊形式追加在对应信息末尾，并配合同色左边框/圆点；每步图例列出代码+简短含义/说明（如 `②G` 仅指补偿后重力/天顶与σ，不把 `②W` 的陀螺积分混入）。
+- `tools/make_zenith_review.py` 增加 `.wf-ct/.wf-legend/.wf-codebox/.wf-itemtags` 样式并在工作流标题说明补充“概念同色标签”；重新生成 `index.html`（96,551 B），workflow traces数据/数值未变。
+- 验证：`node --check tools/zenith_workflow.js`、Python `py_compile`通过；Edge headless CDP实测6步：每步 input/code/calls/formula/calc/out 各类别 `.wf-ct` 数量均>0（如① 8/2/5/4/5/4；②–⑥同样通过），4个取证帧全部通过无undefined/NaN/JS异常；图例标签/颜色与条目标签一致，跨步承接可见；桌面/窄屏无整页横向溢出；截图 `build/workflow-step1.png`、`step4.png`、`step6.png` 已更新。同步更新 Review README 与主README说明。无生产代码/配置/数值修改，未commit/push。
+
+## 230. Review 工作流节点用真实连线串成流程（2026-12-24）
+
+- 用户要求尝试做成工作流样式，用线连接起来（难布局可放弃）。实现用 **SVG 覆盖层动态连线**，不改页面其他布局：
+  - `tools/zenith_workflow.js`：`#wfStrip` 内改为 `.wf-track`（flex，节点 min-width 138px、gap 52px）+ 绝对定位 `<svg id="wfLinks">`；`drawWfLinks()` 读取6个节点相对 track 的 bounding rect，在相邻节点间绘制水平连线（若换行则三次贝塞尔）、marker 箭头、中点端口圆点；状态颜色由当前 `wfStep` 决定：`i+1<=wfStep` 为 done 绿实线，`i===wfStep` 为 active 蓝虚线（等待推进），其余 pending 灰线；每次 renderWf 后立即绘制并 `requestAnimationFrame`/`setTimeout(120ms)` 补绘，window resize 与 workflow ResizeObserver 触发重绘；窄屏随 `.wf-strip` 横向滚动。
+  - `tools/make_zenith_review.py` CSS：`.wf-track/.wf-links/.wf-link` + `wf-flow` 虚线流动动画（`prefers-reduced-motion:reduce` 关闭动画）；移除旧文字箭头 `.wf-arrow`；节点 z-index=1、SVG pointer-events none。
+  - 重新生成 `index.html`（99,526 B）；数据/数值与概念标签未改。
+- 验证：`node --check tools/zenith_workflow.js`、Python `py_compile`通过；Edge headless CDP实测：5条 `.wf-link`、3个marker、5个端口圆点、零长度连接线=0；初始active=1/pending=4；推进到第2/3/4/5步分别为done=1/2/3/4、active=1、pending=3/2/1/0；第6步全部done；Prev/Reset/自动播放/切帧、4取证帧一致性、窄屏无整页横向溢出均通过，无JS异常；截图 `build/workflow-step1.png`、`step4.png`（绿实线→蓝虚线→灰线，带箭头和端点圆点）已更新。Review README与主README同步说明。无生产代码/配置/数值修改，未commit/push。
+
+## 231. Review 单步内部：输入→代码→调用/数据→公式→演算→输出 用线连接（2026-12-24）
+
+- 用户澄清上一轮误解：不是连①–⑥的六个阶段，而是把单步内的 **输入、代码、相关调用/函数/数据来源、公式、数值与演算**用线连起来。已实现并保留顶部阶段连线。
+- `tools/zenith_workflow.js`：单步内容从 `.wf-grid` 左右两栏改为 `.wf-chain` 网格工作流，6个独立节点 `.wf-n-box[data-wfnode=input|code|calls|formula|calc|output]`，DOM顺序=数据流顺序；check/note 放底部 `.wf-after` 说明条不参与连线。
+  - 桌面（>980px）两列蛇形：Row1 Input(左)→Code(右)；Row2 Calls(右)→Formula(左)；Row3 Calc(左)→Output(右)；竖向连接 Code→Calls、Formula→Calc。水平连接取同一行靠上共同高度 `max(tops)+min(42,min(height)/2)`（align-items:start，避免高表格把输出卡拉成空白长块）；竖向连接取列中心 x、源底→目标顶。
+  - 窄屏（≤980px）：`.wf-chain` 单列、节点按 DOM 顺序纵向 stack，连接线全部改为相邻节点垂直向下。
+  - `drawWfChainLinks()` 与顶部 `drawWfLinks()` 相同思路生成 SVG overlay：`#wfChainLinks` 5条 `.wf-step-link` 蓝色流动虚线（带 `marker-end` 箭头）+ 每条1个 `wf-step-ring` 与 `wf-step-dot` 端口圆点；每次 renderWf 立即/rAF/120ms重绘，window resize 与 ResizeObserver(workflow)同时重绘两套连线。
+  - `tools/make_zenith_review.py`：新增 `.wf-chain/.wf-n-box/.wfn-*/.wf-after/.wf-step-links/.wf-step-link/.wf-step-dot/.wf-step-ring` 样式与 980px 媒体查询；工作流头部说明改写为单步内部六节点连线+概念同色标签；移除旧的“代码/公式在左，代入数值与输出在右”布局说法。重生成 `index.html`（104,766 B）。
+- 验证：`node --check tools/zenith_workflow.js`、Python `py_compile`通过；Edge headless CDP实测（1500×1300与390移动模拟）：
+  - 初始①：6个 `.wf-n-box`、5条 `.wf-step-link`、5个端口圆点、零长度线0；桌面路径d示例：`M663.5 42.0 L732.5 42.0`（Input→Code向右）、`M1068.8 228.3 L1068.8 299.6`（Code→Calls向下）、`M735.5 347.6 L666.5 347.6`（Calls→Formula向左）、`M330.3 484.7 L330.3 509.7`（Formula→Calc向下）、`M663.5 557.7 L732.5 557.7`（Calc→Output向右）；每步逐级检查均5条连线、6节点、零长度0；Step6最终输出正常；顶部5条阶段连线状态仍正确（1→5条done逐步增加）。
+  - 窄屏：`.wf-chain` grid列为单列（304px），5条连线全部为垂直向下（x相同），仍无零长度；全页scrollWidth=innerWidth无整页横向溢出；无JS异常；4取证帧全链与概念标签检查仍通过。
+  - 截图 `build/workflow-step1.png`、`step4.png`、`step6.png` 更新；Review README与主README同步说明。无生产代码/配置/数值修改，未commit/push。
+
+## 232. Review 工作流概念级精确连线 + 更直观标签（2026-12-24）
+
+- 用户反馈：同一颜色标签在相邻信息块中是多对多呈现，希望有更直观、更贴切的标签与连线。改造为**按概念连线**，不再只有整块之间的通用箭头。
+- `tools/zenith_workflow.js`：
+  - `tagsHtml` 给每个色签加 `data-wf-concept="<id>"`；更新概念字典为更直观的语义标签：①E 曝光窗口、①T 曝光中点 t_mid、①U UTC不确定度、②W 窗口/陀螺积分、②G 重力天顶 upCam/σ、③E 自行历元方向 s_i、③P P3抽检 RMS/θ、④M 匹配星/RMS、④R 姿态 R_icrs、④W 阈值回退、⑤T jdTt/GAST、⑤P TOD 变换 R_tod、⑤S 星图真天顶 upStar、⑥V 星垂修正 upModel、⑥T 模型天顶误差 θ、⑥P 定位 fix (lat/lon)、⑥R GNSS 误差对照；说明文字保留。
+  - `drawWfChainLinks()` 重写：扫描6个 `.wf-n-box` 内带 `data-wf-concept` 的标签，得到每块的概念→首个锚点标签；对相邻5对块取交集 `shared = tagsBy[a]∩tagsBy[b]`，仅共同概念各自画一条曲线（无共享时兜底通用蓝线）。每条曲线的箭头 marker 颜色、端口圆点颜色与概念色一致；在源/目标块中给该概念锚点标签加 `.wf-anchor` 同色外框/微光；线端点取块边端口，横向按锚点所在 y、纵向按锚点所在 x，并用 `spread()` 对同坐标的多个端口做16px错开，曲线用相应方向三次贝塞尔（同一行可能同 y 的线被摊开可分辨）；SVG `<title>` 给 hover 提示“概念：源块→目标块”。
+  - 保留 Input→Code→Calls/函数/数据来源→Formula→Calc/数值与演算→Output 的蛇形/窄屏单列布局与顶部①–⑥阶段连线。每步概念索引下新增「连线规则」说明：只连共同概念、线色/箭头/圆点与标签一致、锚点标签带外框、块内其它同签不重复拉线。
+- `tools/make_zenith_review.py`：加 `.wf-concept-link/.wf-port-dot/.wf-ct.wf-anchor/.wf-linkhint` 样式；`.wf-chain` gap增至46px×96px、媒体查询单列 gap 46px 0；工作流头部说明更新为按概念连线+锚点标签；重生成 `index.html`（109,995 B）。
+- 验证：`node --check tools/zenith_workflow.js`、Python `py_compile`通过；Edge headless CDP（1500×1300；移动模拟）实测：
+  - 初始①：6节点；按概念连线 **11条**、fallback通用线0条、端口圆点11、锚点高亮14处、零长度线0；颜色集合3种（蓝#7FB2FF、琥珀#FFB020、粉#FF8FB1对应①E/①T/①U）。逐级②–⑥概念连线数分别为10/6/12/14/13，全部 fallback=0、零长度=0；锚点高亮分别12/8/16/17/17处；中间所有步骤无 undefined/NaN/JS异常。
+  - 移动模拟：`.wf-chain`单列304px，仍13条概念曲线、fallback0、零长度0；全页scrollWidth=innerWidth无整页横向溢出。
+  - 顶部①–⑥阶段连线（5条）仍正确：初始active1/pending4，推进后done递增；Step6最终输出正常；4取证帧全链与概念标签测试通过。
+  - 截图 `build/workflow-step1.png`（Input→Code蓝①E/琥珀①T、Code→Calls同色曲线、Calls→Formula→Calc→Output多色曲线）、`step4.png`、`step6.png`、`workflow-mobile.png` 更新。Review README与主README同步“按概念精确连线+语义标签”。无生产代码/配置/数值修改，未commit/push。
+
+## 233. 公式·数值代入版 HTML + 数据依赖/P3 口径纠正（2026-12-24）
+
+- 背景：其他会话在 `docs/reviews/20261222-zenith-fix/explainer/` 生成约 105 秒的 005013 单帧说明视频 `section1-explainer.mp4` 及证据文档。用户希望把具体数值直接代入代码与公式更直观，最初尝试另做“数值代入版视频”；后用户明确“做成 html，不用做成视频”，遂停止后台渲染并清理本会话产生的全部 numeric 视频临时产物（`render_section1_numeric_explainer.py`、`_work_numeric/`、`_preview_numeric.log`、`_render_numeric.log`、numeric poster/srt 等），**原版视频与脚本原样保留**，未生成任何新视频。
+- 交付（`tools/make_zenith_review.py` + `tools/zenith_workflow.js`）：生成器同时写两个同源自包含 HTML——`index.html` 默认连线版、`numeric-workflow.html` 默认公式·数值代入版；工作流 header 增加「连线版 / 公式·数值代入版」按钮，共享进度、取证帧、上一步/下一步/重置/自动播放。numeric 模式每步为：左栏 `IN` 概念标签 → `公式 · 数值代入`（符号式 + 下一行代入真实数字 + 结果）→ `代码 · 数值代入`（保留生产调用名与算法逻辑，输入替换为等价字面量并注释结果）；右栏沿用 `calc/OUT/check/note`（同一 `WORKFLOW.frames[wfFrame]` 数据），不画内联连线、不伪造中间量。新增 `numericSubstitutions(idx)` / `renderNumericStage(cur, idx)` 与 `.wf-modes/.wf-numgrid/.wf-nblock/.wf-eqline(.math/.sub/.result/.note)/.wf-code-num` 等样式，窄屏网格单列。六步代表值：① t_mid,mono=5,886,041,453,327,730+500,000,000/2=5,886,041,703,327,730 ns、t_mid,UTC=1,797,871,818,648+250=1,797,871,818,898 ms；② nearCount=692、mean|ω|=0.095001°/s、T_exp=0.036138°、理论 0.023750°、upCam=[0.024044,−0.499989,0.865698]、σ=0.058422°；③ Δyr=(2,461,396.202408357−2,451,545)/365.25=26.971 yr、HR1790 → s=[0.150628,0.982385,0.110596]、P3 6 包含 005013；④ 残差和平方 25,730.437″²、RMS=√(25,730.437/8)=56.712″、92 检测/8 匹配、attitudeσ=0.019927°、7σ→4σ；⑤ R_tod=N·P·R_icrs、det(R_tod)=1、GAST=342.853°、upTruthTod=[−0.201444,0.834829,0.512329]→upStarCam=[0.025743,−0.501063,0.865028]；⑥ θ=acos(upModel·upStar)=0.072457°（星垂前 0.121415°）、lat=30.764414°、lon=120.768238°、ΔN=−6.088 km、ΔE=+5.290 km、d=8.057 km。
+- 口径纠正（依据时间线 `note-85a6499365d4497b` 与 `note-09a163ca01f3446f` 已回复）：顶部 ①–⑥ 节点与连线只表示阅读/推进顺序，**不是严格串行数据流**；真实依赖为 ① `t_mid`→②窗口中心、① `t_mid(UTC)`→③历元 `jdTt`（旁路）、② `upCam/σ_grav`→④姿态辅助、⑥模型天顶（旁路）、**②不向③输出**、③ `s_i(epoch)`→④、④ `R_icrs`→⑤、⑤ `R_tod/upStar`→⑥。工作流 header note 与新增 `.wf-orderhint` 都写明，原错误“②的重力与③的历元同时送入④/⑤/⑥”已删。P3 纠错：`P3CatalogEpochTest` 6 包名单（005013/005334/005357/005846/005158/024237）实际含 005013；原始 `workflow_traces.json` 无 `p3` 字段，由生成器从 P3 表注入；页面/numeric 显示本帧 RMS 56.9→56.7″、θ 0.122→0.123°。`explainer/README.md` 已加新版 HTML/勘误说明并修正第3条；原视频画面内旧注释未动原片。
+- 验证：`node --check tools/zenith_workflow.js`、Python `py_compile tools/make_zenith_review.py`通过；重生成成功（`index.html` links模式、`numeric-workflow.html` numeric模式，均约125 KB、21帧）。Edge headless CDP实测：numeric 初始 active+numeric、6步公式/代码均非空无 undefined/NaN、无 JS 异常；step1 完整时间代入、step3 正确显示 P3 56.9→56.7 且无“不在6包抽检”、step6 含 lat/lon/d；切换 links 出现 `.wf-chain` 与 13 条（step6）概念线、切回 numeric 正常；index 初始 links、`.wf-orderhint` 与依赖文本正确、有 numeric-workflow 链接、无 numeric 视频链接。窄屏模拟（500px）：`.wf-numgrid` 单列 399px、公式正常；页面整体 scrollWidth=566 超出 66px 来自既有 timeline SVG（非 numeric 网格），未改动旧页面。截图 `build/numeric-step1.png`、`numeric-step6.png`、`numeric-mobile-narrow.png`。Review README、主 README、`explainer/README.md` 同步；无生产代码/配置/数值/APK/手机改动，未 commit/push。
+
+## 234. Review 教科书式精读讲义（textbook.html）+ 口径对齐（2026-12-24）
+
+- 背景：用户反馈“感觉我就像小模型，有些地方还是难以理解”，要求另写**教科书式流程文档**：先写公式，再逐一解释各函数、符号、运算方法，再写明调用的函数，最后说明计算结果代表什么，逐节写下去；新的小结里有引用时要注明，并在前文对应位置给出相应引用标号。据此新建纯静态 HTML `docs/reviews/20261222-zenith-fix/textbook.html`（约 228 KB，无脚本、无外部字体/依赖；原视频、App 代码与证据数据均未改）。
+- 文档结构：开卷之前（一句话全貌、六段阅读结构、真实依赖图、证据档案与 6 条口径提醒）→ 第 0 章预备工具（单位向量/点积/叉积与夹角、赤经赤纬、旋转矩阵与转置、小角度旋转、RMS/自由度修正/95%系数、单位换算、`V` 数学工具）→ ①–⑥六章，每章固定「直觉问题 → 编号公式 → 逐符号表（单位、来历、含义）→ 代入 005013 的算例 → 调用的生产函数卡片（Kotlin 名/职责/返回/源码位置）→ 结果含义与边界 → 本节小结」→ 全书回顾（真实依赖图、六个易混概念对照）→ FAQ（六个易读错处）→ 证据字段/生产函数/相关文件速查。
+- 引用体系：`式 n.k` 公式、`符 n.k` 符号/运算、`算 n.k` 数值代入、`码 n.k` 生产函数/调用、`义 n.k` 结果含义、`注 n.k` 口径提醒；每条都有对应 `id` 锚点。8 个 `.summary`（第0章、六章、全书回顾）、43 条小结项全部含可点击「回指」标签，且所有引用都指向更早出现的对应方框；开卷前不设“小结”（避免向前引用），仅保留一段无回指标的路线预告。
+- 讲义核对/澄清的关键事实（均按当前生产代码与 trace，不伪造）：
+  - ③：`star.matches[].catRaRad/catDecRad` 是 `catalog.star()` 的 J2000 参考坐标；实际 `SkyIndex.vectorOf` 用 `StarCatalog.icrs(i,epochJd)` 按自行传播后的向量。讲义给出 HR1790 原始 (81.28276184°,6.34970201°) → 传播 (81.28269588°,6.34960252°)、s_ref=[0.150628464,0.982384589,0.110596495] → s(epoch)=[0.150629624,0.982384606,0.110594769]；P3 表（6包，005013 在内）与生产 RMS 56.712″ 属不同口径。
+  - ④：005013 实际帧 2048×1536、fx缩放 1468.907、pinhole 畸变全0、普通相机分支；7σ→最终4σ，detected=92/matched=8。`attitudeSigmaDeg=0.019927°` 实际为 `√(Σρ²/(N−3))` 自由度修正残差（71.736″），不是完整协方差传播；RMS=56.712″（除以8）；R_icrs 全矩阵与 8 颗残差平方和 25,730.437″² 入文。
+  - ⑤：`precessionMatrix` 仅岁差 P（ζ=0.1735137°、z=0.1720567°、θ=0.1501447°）；`icrsToTod=N·P`；`R_tod=N·P·R_icrs`（全矩阵、det/正交检查入文）；upStarCam 由 GNSS 真值审计得 [0.025743156,−0.50106349,0.865027554]。
+  - ⑥：`E=M_ext·M_dev` 已含 M_dev；`StarVertical.correctUp` 为 u_dev=normalize(E⁻¹u_cam)、u′=normalize(u_dev+dt×u_dev)、u_model=normalize(E·u′)。按 E 与 dt_deg 复算 upModelCam=[0.024646047,−0.500533529,0.865366257] 与 trace 9位一致；z_TOD=[−0.202365355,0.835108691,0.511509274] → lat=30.76441413°、lon=120.768238°。GNSS 审计：ΔN=−6.0877 km、ΔE=+5.2899 km、平面 8.0649 km vs haversine truthErrorKm=8.0568 km（差约8m）；θ 向量复算 0.12141498°→0.07245655°（trace 0.072457°，下降40.32%），P1 CSV 0.1209° 是独立口径。误差椭圆：σ_ang=0.06172694°、σ_NS≈6871.44m、σ_EW≈8001.34m、a95=19584.722m/b95=16819.087m/az=90°；明确椭圆代码固定 timeUncertaintySec=0.5，不含①的±4137.364 ms 对时不确定度与其他系统项，是形式误差而非严格95%覆盖率。
+- 同步修改：`tools/make_zenith_review.py` 顶部 HTML 导航同时给出 numeric-workflow.html 与 textbook.html 链接；`tools/zenith_workflow.js` 按代码校正/澄清：① `FrameMeta.utcMs` 不再写成“中点+offset”；③链接页/数值页把 catRaRad 标为参考 J2000 坐标与 s_ref（传播值指向讲义）；④ σ_att 改为自由度修正残差口径；⑤调用顺序改为 `mul(N·P,R_icrs)`、P 标注“仅岁差”；⑥星垂公式改为 `u_model=E·u′` 且注明 E 已含 M_dev、调用卡改 StarVertical 内部矩阵。重生成 `index.html` 与 `numeric-workflow.html`（各约126 KB）；Review README、主 README 同步加入 textbook 入口与说明。
+- 验证：`node --check tools/zenith_workflow.js`、Python `py_compile tools/make_zenith_review.py` 通过；重生成成功。Python HTML 解析与 Edge headless（1500×1250 桌面、390×900 移动）实测 textbook：11个 section、7个 chapter（含第0章）、66个 h3、194个引用标牌（39式/65符/18算/28码/22义/22注）、221个 cite；8个 summary/43条小结项全部带引用，0 个引用不指向更早位置、0 个坏锚点、0 个重复 id、0 JS 异常；点击示例 `#eq-1-1` 实际定位并命中 `:target`；桌面 scrollWidth=1485<innerWidth=1500 无横向溢出；390px 移动端页面 scrollWidth=innerWidth=390（数据宽表仅在各自 `.table-wrap` 内横向滚动），无整页横向溢出。截图 `build/textbook-top.png`、`textbook-ch1.png`、`textbook-ch3.png`、`textbook-ch4.png`、`textbook-ch6.png`、`textbook-faq.png`、`textbook-mobile-top.png`、`textbook-mobile-ch1.png`。numeric/index 回归：numeric 初始模式、P3 正确、6步无 undefined/NaN、切换 links 13条概念线、无 JS 异常；index 初始 links、11条概念线、依赖提示正确、有 numeric/textbook 入口、无 numeric 视频链接。未 commit/push。
+
+## 235. 对照 gyro-harness 2026-12-25 排查：同源天文/日月问题移植修复、重算 Review/讲义并安装 0.9.140（2026-12-25，不推送）
+
+- 背景：用户要求查看 `../gyro-harness` 文档中今天排查的问题，检查 star-positioning 是否有同源问题，有则修复并只安装不推送，必要时更新 Review 与讲义。已读 gyro-harness `PROGRESS.md` §298（1.64.5）、§299（1.64.6）、§300（1.64.7）及 `docs/diagnostics/astro-corrections-20261225.md`、`moon-phase-angle-fix-20261225.md` 和三个提交 diff（cf5aa37、cbf7416、f7ce6ad）。
+- **结论（同源命中）**：
+  1. `astro/Sky.kt` 与 gyro 旧实现逐字同源：`Precession.nutationMatrix` 三个旋转符号全反（2026-12 约 19″；Δψ 对 RA 改正反向）；`Aberration.earthVelocity` 的 `velLon=sunLon+PI/2` 把地球速度方向取反（一阶周年光行差反向约 41″）；`Precession.matrix` 的 ζ/z 左右顺序与 Meeus 21.4 相反（约 0.014″）。全部命中并修复。
+  2. `astro/ephemeris/JplEphemeris.kt` 同源：`eph()/toTod()/topoApparent()` 对一切天体写死 `phaseAngleRad=0.0`，DE440s 月亮的 `Moon.Ephemeris.illuminatedFraction=(1+cos(phase))/2` 恒为 1（满月）；依赖亮部比例的月面质量门控会误拒非满月。已修复。
+  3. `field/Analyzer.kt` 太阳/月亮高度残差分支同源：观测高度先 `altApp−Moon.refractionRad(altApp)` 得真高度，却拿地心星历经旧 `Moon.altitudeRad`（又加简化视差+折射）当期望高度，重复折射/视差口径；已改为站心视位置 TOD 的几何高度 `Moon.geometricAltitudeRad`。gyro 的 SunFix/MoonFix 专属调用在 star-positioning 不存在；两体/行星轨道解算仍按其既有地心星历约定不改（与 gyro §298 一致）。
+  4. **不适用/已在 star 侧正确**：gyro 的 `SunFix/MoonFix/OfflineEvalMain/IntrinsicCalibrator/tools/offline/eval-sunmoon.ps1` 等 harness 专属文件在 star-positioning 不存在；gyro §298 的“预览太阳半径误用月球半径”在上游 star-positioning 早已修好（`FieldSessionController` 预览与镜像候选均按 `Moon.SUN_RADIUS_KM / distanceKm` 计算，本次未改）；gyro §299 的真实点阵包实验/内参解算器本轮不改生产，star 无同一 DOTGRID 入口与离线实验脚本，不做移植；§300 的 `observerIcr` km/m 单位 bug 上游早已为 6378.137 km，未再改。
+- **代码修复**：
+  - `app/src/main/kotlin/com/dsh/starpos/astro/Sky.kt`：头部精度声明改为“章动=Meeus 表 22.A（IAU 1980 20 主项，相对 IAU 2000A 约 1″量级）；光行差=低精度太阳位置+年平均 β（约 0.3″）”；`Precession.matrix` → `mul3(r3(z), r2(-theta), r3(zeta))`（Meeus 21.4）；`Precession.nutationMatrix` → `mul3(r1(epsA+dEps), r3(dPsi), r1(-epsA))`（ERFA iauNumat 约定）；`Aberration.earthVelocity` → `velLon = sunLon - PI / 2`。
+  - `app/src/main/kotlin/com/dsh/starpos/astro/ephemeris/JplEphemeris.kt`：`eph`/`toTod`/`topoApparent` 增加可选 `phaseAngleRad`；新增 `moonPhaseAngleRad(tdb, moonRelEarth)=acos(dot(unit(−r_m), unit(r_s−r_m)))`；`moonGeocentricTod` 用 `moonGeo(tdb)` 算相角；`moonApparentTopocentric` 用 base 时刻 `moonGeo(baseTdb)` 的相位随站心视位置传回；太阳/行星仍为 0（不使用该字段）。
+  - `app/src/main/kotlin/com/dsh/starpos/astro/Moon.kt`：新增 `geometricAltitudeRad(site, ephem, gast)`（站心视位置 TOD 的几何高度，不含折射/不再加视差）；`altitudeRad` 旧约定保留给两体/预览等调用，并在 KDoc 明确与 `geometricAltitudeRad` 的区别。
+  - `app/src/main/kotlin/com/dsh/starpos/field/Analyzer.kt`：太阳高度残差 `sunTopo=EphemerisProvider.sunApparentTopocentric(meta.utcMs, truthRow.lat, truthRow.lon) ?: sun`，`expAlt=Moon.geometricAltitudeRad(site, sunTopo, gast)`；月亮高度残差 `moonTopo=EphemerisProvider.moonApparentTopocentric(meta.utcMs, truth.lat, truth.lon) ?: ephem`，`expAlt=Moon.geometricAltitudeRad(moonSite, moonTopo, gast)`；保留 `Sight`/轨道解算使用的 geocentric 输入不变。
+  - `app/build.gradle.kts`：版本升至 **0.9.140-M2 / versionCode 192**。
+- **测试**：
+  - 新增 `app/src/test/kotlin/com/dsh/starpos/SkyReferenceTest.kt`（4 tests，移植 gyro 独立基准）：章动矩阵逐元素对 ERFA 公式（1e-13）且春分点 RA 章动为正；地球速度方向对 ERFA epv00（<1°）；GMST/GAST 对 ERFA 参考；2026-12-25 与 2026-06-21 日/月站心视位置对 Skyfield：太阳/月亮 RA/Dec 差 **1.54/1.17″** 与 **1.42/1.67″**（修前同源基准为 27–60″），站心几何 alt/az 均 <4″，距离 <1 km。
+  - `EphemerisProviderTest` 新增 2 tests：`geometricAltitude uses topocentric TOD and does not add refraction`（topoGeom=53.91956°，legacyApparent−geom−refr=0.00531°）；`DE440s moon phase angle carries a real illuminated fraction`（2026-12-02：geo/topo lit=0.435362，legacy=0.444324；geo phase=1.700435 rad；不再恒为满月 1.0）。
+  - 定向 `SkyReferenceTest + EphemerisProviderTest` 5/5 通过；**默认全量 `:app:testDebugUnitTest`：86 suites / 191 tests / 0 failures / 0 errors / 0 skipped**（较修前 85/185 新增 1 suite+6 tests；日志 `build/full-tests-0.9.140-astro.log`）。全套也重跑了 P1GravityWindowAuditTest 与 P3CatalogEpochTest（新输出见下）。
+- **证据与数值重算（旧数值被修正后新值取代）**：
+  - 旧 `TempWorkflowTraceDumpTest` 源码已移除，但编译类在 `app/build/intermediates/.../debugUnitTest/.../TempWorkflowTraceDumpTest*.class` 尚存；先备份到 ignored `build/workflow_dump_class/com/dsh/starpos/`，编译新主代码后恢复该类并以 `-x compileDebugUnitTestKotlin` 重跑，由**新生产 `FieldAnalyzer`** 重写 `docs/reviews/20261222-zenith-fix/data/workflow_traces.json`（旧版备份 `build/workflow_traces_before_astro_fix.json`）。重跑后再次清掉 build 中的临时 dump 类。
+  - 005013（旧 → 新）：P 首行 `[0.999978627871, −0.005979930133, −0.002642770547]` → `[0.999978008281, −0.006082657473, −0.002642769936]`；R_tod 首行 `[0.952063786262, 0.291651346517, −0.092271550132]` → `[0.952055640917, 0.291645570825, −0.092373792907]`；upStarCam `[0.025743156, −0.50106349, 0.865027554]` → `[0.025812182, −0.500980132, 0.865073776]`；z_TOD `[−0.202365355, 0.835108691, 0.511509274]` → `[−0.202451142, 0.835052483, 0.511567088]`；thetaDeg 0.072457→0.073483；lat 30.76441413→30.76826916；lon 120.768238→120.77468023；truthErrorKm 8.0568→8.171；ΔN −6.0877→−5.6585 km；ΔE +5.2899→+5.9057 km；椭圆 a95 19584.722→19585.507 m（b95 16819.087 m 不变）；R_icrs/RMS/重力/曝光不变。向量复算 θ_before=0.12151527°、θ_after=0.07348327°，降幅 39.53%（旧 0.12141498°/0.07245655°、40.32%）。
+  - 4 个取证帧（新）：005013 8.171 km / θ 0.073483°；005334 13.301 km / 0.119618°；005357 0.9657 km / 0.008685°；005846 33.0277 km / 0.297026°（旧 8.06/12.59/1.48/32.63 km、θ 0.0725/0.1132/0.0133/0.2934°）。18 帧位置统计（全套中 `PlumbProfileStarVerticalValidateTest` 重跑）：当前候选 n=18 中位 **10.1 km** / 均值 **9.2 km**；零星垂对照中位 9.0 / 均值 11.8 km（旧候选 9.7/9.4）。
+  - P1 全套重跑写回 `docs/diagnostics/zenith-20261222/gravity_window_stats.csv`：005013 `thetaDeg=0.1210`（旧 0.1209），`halfDriftDeg=0.0033` 等不变；P1_SUMMARY n=20 thetaMedian=0.077 thetaMean=0.102 driftMedian=0.005 driftMax=0.008。
+  - P3 全套重跑（RMS 不变、θ 随新 R_tod 变）：005013 θ 0.121→0.122°；005334 0.164→0.164；005357 0.037→0.037；005846 0.275→0.275；005158 0.161→0.164；024237 0.134→0.135；`tools/make_zenith_review.py` 的注入 p3 表已更新为这组新值（RMS 仍各 56.9→56.7、77.7→77.8、104.3→104.9、97.1→97.1、114.6→111.9、58.0→57.8″）。
+  - `tools/zenith_workflow.js`：⑤公式/代码片段更新为修正后的 P/N 顺序与符号、标注 Meeus 20 项截断；18 帧终态文案改 10.1/9.2 km（注明 2026-12-25 重跑）；`tools/make_zenith_review.py` 静态关键数值/顶部卡片同步为 10.1 km、θ 变化≤0.003°，manifest 版本自动 0.9.140-M2/192 并在 release 构建后写入新 APK SHA；Review README、主 README、`explainer/README.md`（注明原版视频保留为 0.9.139-M2 历史片、不重渲染）同步。
+  - `docs/reviews/20261222-zenith-fix/textbook.html`：版本 0.9.140-M2(192)，⑤章动/岁差公式与符号、20 项截断/光行差模型精度、新增注 5.2（同源修复与数值变化说明）；按新 trace 全量替换 P/R_tod/z_TOD/upStarCam/经纬度/ΔN/ΔE/truthErrorKm/θ/降幅/椭圆 a95/P3 表/FAQ/回顾/字段速查，并标注旧 trace 数值不再作为当前生产读数。已用 Edge headless 复测：0 坏锚点/重复 id/JS 异常，8 个 summary/43 条全部回指前文；desktop 1485<1500。数值页 `numeric-workflow.html` 与 `index.html` 已重生成（约 126 KB）；numeric 6 步无 undefined/NaN、P3 新值、final lat=30.768269°/lon=120.774680°/误差 8.17 km、18 帧 10.1/9.2、4 帧 8.17/13.30/0.97/33.03 均实测通过；切换 links 13 条概念线正常。
+- **构建/安装（只安装，不推送）**：用 `.private/starpos-release/` 的发布 keystore 环境变量构建 `:app:assembleRelease` 成功；`app/build/outputs/apk/release/starpos-0.9.140-M2-release.apk`（复制到 `release/`），**59,580,647 B**，SHA-256 `077C1EB3E0B966508B378E30947BC05891B1863CBFF607C9F8771A332D7C8A05`，aapt versionCode 192 / versionName 0.9.140-M2；apksigner V2 证书 `CN=Star Position, OU=Release` 指纹 `25f9130186c8ace5f790c8e161cbdc34a681e0b7cdace62d347c31344e5f012a`（与手机一致）。`release/SHA256SUMS.txt` 追加并校验全部哈希。`adb install -r` 成功保留数据（lastUpdateTime 2026-12-25 09:46:11），`dumpsys package` 确认 code192/0.9.140-M2；冷启动 `am start -W` Status ok / Activity MainActivity / TotalTime 262 ms、topResumedActivity 正常、pid 12520、logcat 无 FATAL；随后 `am force-stop`，pid 为空。未重新安装/清数据，未动手机标定文件。
+- **Git**：仅本地修改与构建，**未 commit、未 push、未 fetch、未动 GitHub Release/远端**；星历/证据/发布 APK 复制均在本地。`release/` 产物已本地追加（按以往发布做法）。旧 `PROGRESS` §228–234 中的旧数值为历史记录，当前读数以本节及重新生成的 Review/讲义为准。
+
+## 236. 案例研究：005357 为什么能到 0.97 km（P3 小变化 ≠ 低误差原因；好星场 + 一次有利的星垂抵消，2026-12-25）
+
+- 背景：用户问“P3 本帧在 RMS 和 θ 变化很小的前提下，误差只有 0.97，从采集数据和画面上看有哪些更优的地方，可能对未来精度提升有帮助”。按最新 0.9.140 修正后 trace，误差 0.97 km 的是 **005357（0.9657 km）**（P3 表中其 RMS 104.3→104.9″、θ 0.037→0.037°）。只做分析，不改 App 代码、不改证据、不重装手机。
+- 交付：新增纯静态案例报告 `docs/reviews/20261222-zenith-fix/005357-case-study.html`（图/表/结论/建议；约 4 张表、2 张图）、可复现对比表 `data/005357-vs-peers.csv`、图片 `images/star-fields-4frames-005357-study.jpg`（四帧 raw16 当前匹配星 2×2 对比）、`images/005357-stars-current.jpg`；Review index/numeric 顶部与 textbook hero/fieldref、Review README、主 README 增加案例链接；PROGRESS 记本节。
+- **关键口径先纠正**：`P3CatalogEpochTest` 调用 `FieldAnalyzer.gravityAt(..., extrinsic=ext)` 拿 `upCam`，**不调用 StarVertical.correctUp**；它的 θ 是**星垂修正前**的原始天顶误差（θ_before），不是最终 θ_after。证据：四帧 P3 epoch θ（0.122/0.164/0.037/0.275°）与 trace 向量复算 θ_before（0.121515/0.163964/0.037325/0.274830°）一致到 0.001°；P3 的 RMS 变化小只说明自行传播影响小（四个帧都小，005846 甚至 ΔRMS=0、Δθ=0，却误差最大 33 km），不能解释最终 0.97。
+- **误差主导关系（四帧均成立）**：实际位置误差 ≈ R⊕·θ_after(rad)，R⊕=6371.0088 km；005013 8.171/8.171 km（θ_after0.073483°）、005334 13.301/13.301（0.119618°）、005357 0.966/0.9657（0.008685°）、005846 33.028/33.0277（0.297026°）。即最终误差几乎就是模型天顶方向与星图真天顶的残余夹角；P3 θ 是修正前值，不能直接对应 0.97。
+- **005357 的真正优势不是低噪声/长曝光**：四帧全部同一 Xiaomi 24122RKC7C、App 0.9.111-M2、500 ms、ISO1600、raw16、2048×1536、同内参（畸变全0）、同 ntp_extrapolated 对时（offset −331 ms、unc 4137–4153 ms）；005357 的重力σ=0.061128°为四帧最高（005013 .058422、005334 .059508、005846 .058222），maxPsfAspect=5.1174 最高（005013 2.6355、005334 2.0282、005846 4.4172），cloudCover .2333 中等，attSigmaDeg .034176° 次高，未加权 RMS 104.923″ 最高；光轴仰角约60.46°（005013 59.89/00533460.27/00584666.38）并非更高仰角优势（最高仰角005846误差最大）。因此不能说其采集质量全面最好。
+- **真正可复制的优势——星场几何/匹配**：005357 匹配 **11 颗**（005013 8、005334 6、005846 6），detected 89；亮星(mag<2.5) **6 颗**（5/5/2），暗星5颗（3/1/4）；flux总和 **6.354**（3.736/4.731/4.221）；匹配星像素 RMS 半径258px、凸包 **0.194 M px²**（0.115/0.035/0.017，约1.7×/5.6×/11.4×）；两两角距均值 **14.0°**、最大 **30.3°**（005013 12.6/26.7、005334 6.4/14.8、005846 4.7/8.9）；Fisher 信息条件数 **27.85**（flux加权37.15）优于 00501330.97/38.85、005334144.01/99.42、005846298.13/219.00；滚转方向Fisher 0.393（flux .170）也最大。未加权 RMS 高是被5颗额外暗星（残差97–187″）拉高；flux加权 RMS=84.23″、最亮6颗 RMS=64.77″，与00501361.62/63.88同级、好于00533483.20/77.83与00584693.59/97.08。生产 Wahba 最终用 flux 加权，页面 `rmsArcsec`/`attitudeSigmaDeg` 是未加权口径——说明“只按未加权 RMS/attitudeσ 选帧”会误判，多匹配暗星+广覆盖有价值；质量指标应联合加权/亮星RMS、匹配数、星场覆盖/凸包/Fisher信息。
+- **画面观察（raw16原图重读）**：四包 raw 为 16 B 头+2048×1536 little-endian u16，按每帧 p1–p99.8、gamma0.75 渲染并叠加当前 trace 匹配星编号（仅显示拉伸；未裁剪未旋转）。005357 画面干净：无三脚架/楼体/显示器/月亮大块前景或眩光，11颗匹配星从左上（HR2286/HR1910）、左中（HR2421）到中央/右下（HR2061、HR1790、HR1903/1852/1788、HR1895），分布最舒展。005013 左下有三脚架腿/支座；005334 右下有楼体/窗框/显示器斜向结构，6颗匹配星挤右上角；005846 右上有整轮过曝月亮及大范围眩光，6颗匹配星挤底边。但005357 maxPSF 最高、云量中等，所以画面优势是“无遮挡/无眩光 + 星场布局”，不是PSF更圆/拖尾更少/背景更暗。旧诊断 `docs/diagnostics/20261222-star-points/annotated-*.jpg` 为旧配置（ext5.669°+sv5.676°），仅用于观察构图，数值未混用。
+- **核心机制——一次有利的抵消**：定义相机切平面原始误差向量 e=extUpCam→upStarCam（|e|=θ_before）、星垂修正向量 c=extUpCam→upModelCam（|c|=星垂修正量）、夹角φ，θ_after≈|e−c|=√(|e|²+|c|²−2|e||c|cosφ)。四帧：005013 |e|.121515°、|c|.050232°、φ13.1°→θ_after.073483°；005334 .163964/.045834/12.5°→.119618；**005357 .037325/.045972/1.1°→.008685°**；005846 .274830/.051285/110.9°→.297026°。005357 星垂前原始误差已是四帧最小（约4.15 km等效），且固定 dt 的修正方向与它仅差1.1°；修正量0.0460°略大于原始误差0.0373°，超额抵消只剩0.008685°（0.966km）。相反005846修正方向几乎反向，星垂把误差从30.6km推高到33.0km。**若未来把原始误差降到0却仍用当前固定dt，单dt≈0.046°≈5.1km 会从“补偿”变“过修正”**；因此必须把外参/星垂/重力/折射联合标定，上游模型一改就重标，不要让星垂成为掩盖系统误差的垫片。
+- **对将来精度提升的建议（报告§6详述）**：①优先管共同模天顶残差，而非姿态随机误差/星点RMS；②星垂与上游（重力/外参/折射）联合标定，姿态依赖残差建模/分桶，避免单帧过拟合；③采集规范复制“干净无遮挡无月亮 + 亮星/多星舒展分布”，保持500ms/ISO1600/raw16稳定支撑，仰角不是越高越好（60.5°的005357优于66.4°的005846）；④质量指标用几何感知+flux加权/截尾RMS/亮星RMS，不只看未加权RMS/PSF；⑤UTC时间不确定度是下一个被掩盖的瓶颈：四帧均±4137–4153ms（离线38h NTP外推），4.14s≈62″经度≈纬度30.8°处东西向约1.65km，已大于005357残余0.97km；误差椭圆却固定只用0.5s，未来亚公里必须改善对时并纳入真实时间项；⑥误差模型分层（共同模+随机+时间），当前椭圆a95≈22.2km（005357）远大于实测，不适合当选择/告警唯一依据。⑦多帧融合/选帧应偏好“星场几何好+共同模残差小”，不要奖励偶然抵消。
+- **验证/限制**：报告 HTML 经 HTMLParser 检查无坏链接/缺失图片；Edge headless 1440×1100/390×900 实测 4 表、1图 naturalWidth=2048 加载成功、无 JS 异常、desktop scrollW1425<1440、mobile scrollW=innerW=390（宽表仅容器内横滚）；数值CSV与报告一致。分析基于4个完整六步帧+18帧总体中位/均值做参照，005357为个别有利案例，不宣称统计因果；几何/Fisher指标用trace像素与包内针孔内参（畸变全0），忽略各向异性质心系统误差；φ为切平面小角度近似；不修改App/证据/APK/手机。
+
+- 补充（§235 收尾）：新增公共 `Moon.geometricAltitudeRad` 后已运行 `tools/build_function_index.py`，`docs/function-index.md` 从 1008 更新为 **1010** 个符号；README 的索引计数同步为 1010。

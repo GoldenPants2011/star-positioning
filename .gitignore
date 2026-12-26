@@ -2,6 +2,7 @@
 field-inbox/
 # === 备份快照（不纳入版本库）===
 0.9.16bak/
+catalog/stars-j2016.bin.archived
 # === 构建产物 ===
 .gradle/
 build/
@@ -22,3 +23,6 @@ __pycache__/
 
 # === 真实照片验证素材（已移出项目，不纳入版本库）===
 real-images/
+
+# === 文档目录（含截图、诊断、Review、讲义、视频等本机资料；整目录仅本机留存，不纳入版本库、不随源码分发）===
+docs/

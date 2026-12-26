@@ -126,4 +126,55 @@ class EphemerisProviderTest {
             JplEphemeris.uninstall()
         }
     }
+
+    @Test
+    fun `geometric altitude uses topocentric TOD and does not add refraction`() {
+        val kernel = File(root, "ephemeris/de440s/de440s.bsp")
+        assertTrue("kernel missing", kernel.isFile)
+        assertTrue(JplEphemeris.install(kernel))
+        try {
+            val lat = 30.8
+            val lon = 120.7
+            val site = Moon.Site(Math.toRadians(lat), Math.toRadians(lon))
+            val gast = SkyContext.at(ms).gast
+            val topo = EphemerisProvider.moonApparentTopocentric(ms, lat, lon)
+            val geo = EphemerisProvider.moonGeocentricTod(ms)
+            val geom = Moon.geometricAltitudeRad(site, topo, gast)
+            val ha = gast + site.lonRad - topo.raRad
+            val manual = Math.asin(
+                kotlin.math.sin(site.latRad) * kotlin.math.sin(topo.decRad) +
+                    kotlin.math.cos(site.latRad) * kotlin.math.cos(topo.decRad) * kotlin.math.cos(ha),
+            )
+            assertEquals("geometricAltitude must match the topocentric geometric formula", manual, geom, 1e-12)
+            val legacyApparent = Moon.altitudeRad(site, geo, ms, gast) // geocentric + simplified parallax + refraction
+            val refr = Moon.refractionRad(geom)
+            val diffDeg = deg(legacyApparent - geom - refr)
+            println("GEOM_ALT topoGeom=${deg(geom)} legacyApparent=${deg(legacyApparent)} refr=${deg(refr)} diffDeg=$diffDeg")
+            // 去掉折射后，旧“地心+简化视差”与站心视位置几何高度应在 0.05° 内（月亮视差量级 ~1° 已由 topo 吸收）。
+            assertTrue("legacy apparent altitude minus refraction should approximate topocentric geometric altitude, diff=$diffDeg", kotlin.math.abs(diffDeg) < 0.05)
+        } finally {
+            JplEphemeris.uninstall()
+        }
+    }
+
+    @Test
+    fun `DE440s moon phase angle carries a real illuminated fraction`() {
+        val kernel = File(root, "ephemeris/de440s/de440s.bsp")
+        assertTrue("kernel missing", kernel.isFile)
+        assertTrue(JplEphemeris.install(kernel))
+        try {
+            val lat = 30.8
+            val lon = 120.7
+            val geo = EphemerisProvider.moonGeocentricTod(ms)
+            val topo = EphemerisProvider.moonApparentTopocentric(ms, lat, lon)
+            val legacy = Moon.ephemerisAtLegacy(ms)
+            println("MOON_PHASE ms=$ms geoLit=${geo.illuminatedFraction} topoLit=${topo.illuminatedFraction} legacyLit=${legacy.illuminatedFraction} geoPhase=${geo.phaseAngleRad}")
+            // 2026-12-02 不是满月：旧实现 phaseAngle=0 使 lit=1.0，亮部质量门控会拒绝所有非满月包。
+            assertTrue("DE440s moon illuminatedFraction should not be hard-coded full moon", geo.illuminatedFraction < 0.95)
+            assertTrue("topocentric moon phase should stay close to geocentric", kotlin.math.abs(topo.illuminatedFraction - geo.illuminatedFraction) < 0.05)
+            assertTrue("DE440s moon phase should agree coarsely with legacy Meeus phase", kotlin.math.abs(geo.illuminatedFraction - legacy.illuminatedFraction) < 0.12)
+        } finally {
+            JplEphemeris.uninstall()
+        }
+    }
 }

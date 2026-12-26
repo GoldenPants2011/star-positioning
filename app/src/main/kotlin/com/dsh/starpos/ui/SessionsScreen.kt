@@ -28,14 +28,17 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
 import com.dsh.starpos.field.BundleReader
+import com.dsh.starpos.field.SessionJointAnalyzer
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 /** 会话（采集包）列表：查看/分享 ZIP。骨架版，后续加逐帧质量预览、删除、批量导出。 */
 @Composable
-fun SessionsScreen(onOpenResults: () -> Unit = {}, onOpenCleanup: () -> Unit = {}) {
+fun SessionsScreen(onOpenResults: () -> Unit = {}, onOpenCleanup: () -> Unit = {}, onOpenZenith: () -> Unit = {}) {
     val context = LocalContext.current
     val root = remember {
         File(context.getExternalFilesDir(null) ?: context.filesDir, "sessions")
@@ -46,6 +49,21 @@ fun SessionsScreen(onOpenResults: () -> Unit = {}, onOpenCleanup: () -> Unit = {
     var renameTarget by remember { mutableStateOf<File?>(null) }
     var renameText by remember { mutableStateOf("") }
     var renameError by remember { mutableStateOf<String?>(null) }
+    var selectedKinds by remember { mutableStateOf(PACKAGE_TYPE_KEYS) }
+    var kindMap by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
+    // 旧包（无 star-/sun-/… 前缀）的类型要读 manifest；后台补全，避免筛选/首屏卡 UI
+    LaunchedEffect(files) {
+        kindMap = if (files.isEmpty()) emptyMap() else withContext(Dispatchers.IO) {
+            files.associate { it.name to SessionJointAnalyzer.kindOf(it) }
+        }
+    }
+    val filteredFiles = remember(files, selectedKinds, kindMap) {
+        files.filter { f ->
+            val kind = kindMap[f.name] ?: SessionJointAnalyzer.kindOfName(f)
+            kind in selectedKinds
+        }
+    }
+    val filtering = selectedKinds != PACKAGE_TYPE_KEYS
 
     Column(Modifier.fillMaxSize().background(AppBg)) {
         Row(
@@ -56,7 +74,7 @@ fun SessionsScreen(onOpenResults: () -> Unit = {}, onOpenCleanup: () -> Unit = {
             Column(Modifier.weight(1f)) {
                 Text("会话", color = AppText, fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
                 Text(
-                    "${files.size} 个包 · ZIP ${Storage.formatBytes(stats.zipBytes)} · 原始 ${Storage.formatBytes(stats.dirBytes)} · 可用 ${Storage.formatBytes(stats.freeBytes)}",
+                    "${if (filtering) "${filteredFiles.size}/${files.size}" else "${files.size}"} 个包 · ZIP ${Storage.formatBytes(stats.zipBytes)} · 原始 ${Storage.formatBytes(stats.dirBytes)} · 可用 ${Storage.formatBytes(stats.freeBytes)}",
                     color = if (stats.freeBytes < Storage.DANGER_FREE_BYTES) AppBad else AppDim,
                     fontSize = 9.sp, maxLines = 1,
                 )
@@ -65,6 +83,13 @@ fun SessionsScreen(onOpenResults: () -> Unit = {}, onOpenCleanup: () -> Unit = {
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
             ) {
+                Text(
+                    "天顶图",
+                    color = AppAccent,
+                    fontSize = 12.sp,
+                    maxLines = 1,
+                    modifier = Modifier.clickable { onOpenZenith() }.padding(horizontal = 6.dp, vertical = 8.dp),
+                )
                 Text(
                     "结果页",
                     color = AppAccent,
@@ -91,6 +116,12 @@ fun SessionsScreen(onOpenResults: () -> Unit = {}, onOpenCleanup: () -> Unit = {
                 )
             }
         }
+        PackageTypeFilterRow(
+            selected = selectedKinds,
+            onToggle = { k -> selectedKinds = if (k in selectedKinds) selectedKinds - k else selectedKinds + k },
+            onSelectAll = { selectedKinds = PACKAGE_TYPE_KEYS },
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp),
+        )
         if (files.isEmpty()) {
             Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -99,13 +130,21 @@ fun SessionsScreen(onOpenResults: () -> Unit = {}, onOpenCleanup: () -> Unit = {
                     Text("去「采集」页拍一帧，完成后会出现在这里", color = AppDim.copy(alpha = 0.7f), fontSize = 11.sp)
                 }
             }
+        } else if (selectedKinds.isEmpty()) {
+            Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                Text("请至少勾选一种数据包类型（右上「全选」可恢复全部）", color = AppWarn, fontSize = 12.sp)
+            }
+        } else if (filteredFiles.isEmpty()) {
+            Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                Text("当前类型筛选下没有采集包；可勾选其它类型或点「全选」", color = AppDim, fontSize = 12.sp)
+            }
         } else {
             LazyColumn(
                 Modifier.weight(1f).fillMaxWidth(),
                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                items(files) { f ->
+                items(filteredFiles) { f ->
                     SessionRow(
                         file = f,
                         onDetail = { detail = f },

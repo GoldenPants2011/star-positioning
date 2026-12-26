@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -36,6 +37,8 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import com.dsh.starpos.android.AccelBiasStore
 import com.dsh.starpos.android.DiagLog
 import com.dsh.starpos.android.ImuBiasCalibrator
@@ -52,16 +55,33 @@ private const val BIAS_COLLECT_SECONDS = 12
 private const val BIAS_MAX_POSES = 12
 
 /**
- * IMU 加速度计零偏：任意姿态拟合（全屏页面，从设置页进入）。
+ * IMU 加速度计零偏：任意姿态拟合（采集→标定进入；全屏弹窗）。
  *
  * 0.9.134 起：
- * - 独立全屏页面，不在现场采集页/相机预览之上弹窗；入口在设置页，标定时相机不启用（不亮）；
+ * - 独立全屏 Dialog；入口在采集→标定；FieldScreen 显示期间调用 pausePreview() 释放相机，关闭后恢复预览；
  * - 任意稳定姿态静置 12 s 采样，至少 6 个自动求解，建议 8–12（最多 12）；
  * - 与手机当前已存零偏/等效倾斜并列；仅手动点“保存并生效”才覆盖旧标定；
  * - 保存成功后按钮锁定为“已保存”（避免重复保存）；新增姿态或重新开始会解除锁定。
  */
+/**
+ * 全屏弹窗包装：入口在 采集 → 标定。FieldScreen 在其显示期间调用 controller.pausePreview()
+ * 释放相机，因此弹窗覆盖期间相机不会亮/预览；关闭后 FieldScreen 再恢复预览。
+ */
 @Composable
-fun BiasCalibrationScreen(onBack: () -> Unit) {
+fun BiasCalibrationDialog(onDismiss: () -> Unit) {
+    var running by remember { mutableStateOf(false) }
+    Dialog(
+        onDismissRequest = { if (!running) onDismiss() },
+        properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
+    ) {
+        Surface(Modifier.fillMaxSize(), color = AppBg) {
+            BiasCalibrationScreen(onBack = onDismiss, onRunningChange = { running = it })
+        }
+    }
+}
+
+@Composable
+fun BiasCalibrationScreen(onBack: () -> Unit, onRunningChange: (Boolean) -> Unit = {}) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val calibrator = remember { ImuBiasCalibrator(context) }
@@ -79,6 +99,7 @@ fun BiasCalibrationScreen(onBack: () -> Unit) {
     BackHandler {
         if (!running) onBack()
     }
+    LaunchedEffect(running) { onRunningChange(running) }
     DisposableEffect(Unit) {
         onDispose {
             calibrator.cancel()

@@ -348,8 +348,9 @@ object Moon {
     class Site(val latRad: Double, val lonRad: Double)
 
     /**
-     * 月亮的地平高度角（rad，含视差与大气折射）。
-     * 观测者位置未知时就是待求量；解算时反复调用。
+     * 旧调用约定：地心星历 + 简化月亮视差 + 大气折射后的**视高度角**（rad）。
+     * 若传入的 ephem 已是站心视位置（如 [EphemerisProvider.moonApparentTopocentric]），再用本函数会
+     * 重复加视差/折射；那种情况应改用 [geometricAltitudeRad] 直接读取站心视位置的几何高度角。
      */
     fun altitudeRad(site: Site, ephem: Ephemeris, utcMillis: Long, gast: Double): Double {
         // 地平坐标：时角 H = GAST + λ - α，高度 = asin(sinφ sinδ + cosφ cosδ cosH)
@@ -362,6 +363,19 @@ object Moon {
         val hp = asin((6378.14 / ephem.distanceKm).coerceIn(-1.0, 1.0))
         val altTopo = altGeo - hp * cos(altGeo)
         return altTopo + refractionRad(altTopo)
+    }
+
+    /**
+     * 站心视位置（已含光行时/站心视差/周年光行差并转到 TOD 的方向）的**几何高度角**（rad），
+     * **不含大气折射**。适合与“观测高度先扣折射得到的真高度”直接比较；不要再调用会叠视差/折射的
+     * [altitudeRad]（[altitudeRad] 是给地心星历 + 简化视差 + 视高度的旧调用约定保留的）。
+     */
+    fun geometricAltitudeRad(site: Site, ephem: Ephemeris, gast: Double): Double {
+        val ha = normPi(gast + site.lonRad - ephem.raRad)
+        return asin(
+            (sin(site.latRad) * sin(ephem.decRad) +
+                cos(site.latRad) * cos(ephem.decRad) * cos(ha)).coerceIn(-1.0, 1.0),
+        )
     }
 
     /** 月亮方位角（rad，自北向东），供诊断与两体定位用。 */
@@ -803,5 +817,4 @@ object MoonQuality {
         return Moon.solveOrbit(sights) to dropped
     }
 }
-
 

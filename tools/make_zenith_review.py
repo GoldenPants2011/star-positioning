@@ -82,12 +82,13 @@ def mixed_table_html() -> str:
 
 # P3 sampled epoch propagation results
 p3 = {
-    "005013": {"j2000Rms":56.9,"epochRms":56.7,"j2000Theta":0.122,"epochTheta":0.123},
-    "005334": {"j2000Rms":77.7,"epochRms":77.8,"j2000Theta":0.157,"epochTheta":0.157},
-    "005357": {"j2000Rms":104.3,"epochRms":104.9,"j2000Theta":0.035,"epochTheta":0.035},
-    "005846": {"j2000Rms":97.1,"epochRms":97.1,"j2000Theta":0.268,"epochTheta":0.268},
-    "005158": {"j2000Rms":114.6,"epochRms":111.9,"j2000Theta":0.164,"epochTheta":0.167},
-    "024237": {"j2000Rms":58.0,"epochRms":57.8,"j2000Theta":0.140,"epochTheta":0.141},
+    # 2026-12-25 年章动/岁差/光行差修正后重跑 P3CatalogEpochTest（RMS 不变，θ 按新 R_tod）
+    "005013": {"j2000Rms":56.9,"epochRms":56.7,"j2000Theta":0.121,"epochTheta":0.122},
+    "005334": {"j2000Rms":77.7,"epochRms":77.8,"j2000Theta":0.164,"epochTheta":0.164},
+    "005357": {"j2000Rms":104.3,"epochRms":104.9,"j2000Theta":0.037,"epochTheta":0.037},
+    "005846": {"j2000Rms":97.1,"epochRms":97.1,"j2000Theta":0.275,"epochTheta":0.275},
+    "005158": {"j2000Rms":114.6,"epochRms":111.9,"j2000Theta":0.161,"epochTheta":0.164},
+    "024237": {"j2000Rms":58.0,"epochRms":57.8,"j2000Theta":0.134,"epochTheta":0.135},
 }
 
 rows = []
@@ -144,14 +145,25 @@ for src, name in [
     s = ROOT/"docs/diagnostics/20261222-star-points"/src
     if s.is_file(): shutil.copy2(s, IMGS/name)
 
+# ①–⑥ 逐级数值链：workflow_traces.json 由生产 FieldAnalyzer 对四个含逐星诊断的取证帧重算得到
+# （见 PROGRESS：临时 Java/JUnit dump，当前候选 ext=plumb-144209-candidate、sv=plumb-144209-sv-candidate）。
+workflow_path = DATA/"workflow_traces.json"
+workflow = json.loads(workflow_path.read_text(encoding="utf-8")) if workflow_path.is_file() else {"profile": {}, "frames": {}}
+for name, fr in workflow.get("frames", {}).items():
+    st = p1.get(name)
+    if st:
+        fr.setdefault("imu", {})["halfDriftDeg"] = float(st.get("halfDriftDeg") or 0.0)
+        fr.setdefault("zenith", {})["thetaZeroSvDeg"] = float(st.get("thetaDeg") or 0.0)
+    fr.setdefault("zenith", {})["p3"] = p3.get(name)
+
 manifest = {
-    "review": "2026-12-22 天顶误差修复：P-1/P0/P1 + 自行历元 + 成对 profile；0.9.131 DE440s 内置与行星/星表审计更新",
+    "review": "2026-12-22 天顶误差修复：P-1/P0/P1 + 自行历元 + 成对 profile；0.9.131 DE440s 内置与行星/星表审计更新；0.9.139 生产重算 ①–⑥ 单步数值工作流；0.9.140（2026-12-25）移植同源章动/岁差/光行差修正后重算 4 帧+P1/P3 与页面/讲义",
     "appVersion": APP_VERSION, "versionCode": APP_CODE,
     "apkSha256": APK_SHA,
     "activeProfile": {"ext_angle_deg": round(ext_angle,3), "sv_mag_deg": round(sv_mag,3), "note": "垂线外参 + 极小星垂（成对导入；实际 active 以手机 applied 文件为准）"},
     "frames": len(rows), "validFrames": 21,
     "generator": "tools/make_zenith_review.py",
-    "dataSources": ["field-inbox/new-20261222/*.zip", "field-inbox/new-20261222-0244/*.zip", "gravity_window_stats.csv",
+    "dataSources": ["field-inbox/new-20261222/*.zip", "field-inbox/new-20261222-0244/*.zip", "gravity_window_stats.csv (2026-12-25 rerun after astro fixes)", "workflow_traces.json (production FieldAnalyzer on 4 audited frames, re-dumped 2026-12-25 after astro fixes)",
                     "docs/diagnostics/planet-point-source-dec2.csv", "docs/diagnostics/mixed-catalog-eval-20261222.csv"],
 }
 (OUT/"manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -184,6 +196,84 @@ table{width:100%;border-collapse:collapse;font-size:12px}th,td{border-bottom:1px
 .nodeout{margin-top:7px;padding:7px 9px;background:#0b1422;border:1px dashed #334b6c;border-radius:6px;font-size:12px;line-height:1.65}
 .pass{color:var(--ok)}.theory{color:#bda7ff}.small{font-size:11px;color:var(--dim)}
 a{color:var(--accent)} details{margin:8px 0} summary{cursor:pointer;color:var(--accent)}
+/* ①–⑥ 单步数值工作流 */
+.wf-head{display:flex;flex-wrap:wrap;gap:12px;justify-content:space-between;align-items:flex-start;margin-bottom:10px}
+.wf-title{font-size:20px;font-weight:700;color:#dce9ff;margin-bottom:3px}.wf-controls{display:flex;flex-wrap:wrap;gap:7px;align-items:center}
+.wf-controls .primary{background:var(--accent);border-color:var(--accent);color:#0a0e17;font-weight:700}
+.wf-controls .primary:hover{filter:brightness(1.08)}.wf-controls button:disabled{opacity:.36;cursor:not-allowed}
+.wf-strip{display:block;overflow-x:auto;padding:5px 2px 12px;margin:2px 0 4px}
+.wf-track{display:flex;align-items:stretch;gap:52px;position:relative;width:100%;min-width:max-content;padding:0 1px}
+.wf-links{position:absolute;inset:0;overflow:visible;pointer-events:none;z-index:0}
+.wf-link{fill:none;stroke-width:2.4;stroke-linecap:round;stroke-linejoin:round}
+.wf-link.done{stroke:#57d39b}.wf-link.active{stroke:#7fb2ff;stroke-dasharray:6 4;animation:wf-flow 1.15s linear infinite}.wf-link.pending{stroke:#34506d;opacity:.72}
+@keyframes wf-flow{to{stroke-dashoffset:-20}}@media(prefers-reduced-motion:reduce){.wf-link.active{animation:none}}
+.wf-node{min-width:138px;flex:1 0 138px;background:#101b2c;border:1px solid var(--line);border-radius:9px;padding:8px 10px;cursor:pointer;text-align:left;color:var(--dim);position:relative;z-index:1}
+.wf-node .n{font-size:17px;font-weight:700;margin-right:5px}.wf-node .nm{font-size:12px;font-weight:650;color:#c8d8ee}.wf-node .st{font-size:10px;margin-top:2px}
+.wf-node.active{border-color:var(--accent);background:#14263c;box-shadow:inset 0 0 0 1px var(--accent),0 0 0 2px rgba(127,178,255,.12)}.wf-node.active .nm,.wf-node.active .n{color:var(--accent)}
+.wf-node.done{border-color:#2d6d59;background:#12271f}.wf-node.done .st{color:var(--ok)}.wf-node.pending{cursor:not-allowed;opacity:.55}
+.wf-orderhint{font-size:10.5px;color:#a9c6e8;line-height:1.6;background:#0d1929;border:1px dashed #335171;border-radius:7px;padding:5px 9px;margin:2px 0 6px}
+.wf-orderhint b{color:#ffcf7a}
+.wf-handoff{display:flex;flex-wrap:wrap;gap:8px;align-items:stretch;margin:8px 0 12px}
+.wf-chip{background:#0e1929;border:1px solid #2a405b;border-radius:8px;padding:6px 9px;font-size:11px;line-height:1.5}
+.wf-chip .k{color:var(--dim);font-size:10px;margin-right:5px}.wf-chip .v{font-family:ui-monospace,Consolas,monospace;color:#d8e7ff;word-break:break-word}
+.wf-handstep{display:flex;align-items:center;color:var(--accent);font-weight:650;padding:0 2px;font-size:12px}
+.wf-grid{display:grid;grid-template-columns:minmax(0,1.06fr) minmax(0,.94fr);gap:14px}@media(max-width:1100px){.wf-grid{grid-template-columns:1fr}}
+.wf-stagehead{display:flex;gap:10px;align-items:flex-start;margin-bottom:9px}.wf-badge{flex:0 0 38px;height:38px;border-radius:50%;display:flex;align-items:center;justify-content:center;background:var(--accent);color:#0a0e17;font-size:18px;font-weight:800}
+.wf-stagetitle{font-size:16px;font-weight:700;color:#eaf3ff;line-height:1.35}.wf-stagecall{font-size:11px;color:var(--dim);margin-top:2px;font-family:ui-monospace,Consolas,monospace;word-break:break-word}
+.wf-col{background:#0e1726;border:1px solid var(--line);border-radius:9px;padding:11px 12px;min-width:0}.wf-col h4{margin:0 0 7px;font-size:12px;color:#a9caff;font-weight:650;letter-spacing:.02em}.wf-sec{margin-bottom:12px}.wf-sec:last-child{margin-bottom:0}
+.wf-code{background:#080f1b;border:1px solid #243b56;border-left:3px solid #7fb2ff;border-radius:6px;padding:9px 10px;white-space:pre-wrap;overflow-x:auto;font:11.5px/1.6 ui-monospace,Consolas,"Cascadia Mono",monospace;color:#d6e2f4;margin:0;tab-size:2}
+.wf-code .c{color:#7f9bbd}.wf-code .kw{color:#c8a8ff}.wf-code .fn{color:#8fd8b5}.wf-code .num{color:#ffcf7a}
+.wf-calls{display:flex;flex-wrap:wrap;gap:5px}.wf-fn{font-family:ui-monospace,Consolas,monospace;font-size:10.5px;color:#bfe0ff;background:#13253b;border:1px solid #2a4564;border-radius:5px;padding:2px 6px}
+.wf-file{font-family:ui-monospace,Consolas,monospace;font-size:10px;color:#ffcf7a;background:#2b2414;border:1px solid #574520;border-radius:5px;padding:2px 6px}
+.wf-formula{background:#101a2a;border:1px dashed #365171;border-radius:6px;padding:8px 10px;font-size:12.5px;line-height:1.85;color:#dfeaff}.wf-formula .eq{display:block;font-family:ui-monospace,Consolas,monospace;color:#d5e4ff;padding:2px 0}.wf-formula .var{color:#ffcf7a}.wf-formula .op{color:#8fd8b5}
+.wf-input{border-left:3px solid #ffb020;background:#141a22}.wf-output{border-left:3px solid var(--ok);background:#0d1e1a}
+.wf-kv{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:3px 10px;font-size:11.5px;line-height:1.55}.wf-kv .k{color:var(--dim)}.wf-kv .v{font-family:ui-monospace,Consolas,monospace;color:#e4efff;word-break:break-word}
+.wf-num{background:#0c1625;border:1px solid #29445f;border-radius:9px;padding:11px 12px;min-width:0}.wf-num h4{margin:0 0 8px;font-size:12px;color:#a9caff;font-weight:650}
+.wf-calc{display:flex;flex-direction:column;gap:7px}.wf-line{display:flex;gap:8px;font-size:11.5px;line-height:1.65;color:#d5e2f2}.wf-line .dot{flex:0 0 17px;height:17px;border-radius:50%;background:#1d3a5a;color:#9bc8ff;font-size:10px;display:flex;align-items:center;justify-content:center;margin-top:1px}
+.wf-line .expr{font-family:ui-monospace,Consolas,monospace;color:#e4efff;word-break:break-word}.wf-line .res{font-family:ui-monospace,Consolas,monospace;color:#ffcf7a;font-weight:650}
+.wf-outbox{background:#0b1d18;border:1px solid #2d6d59;border-radius:8px;padding:9px 10px;margin-top:9px}.wf-outbox.final{border-color:#7fb2ff;background:#102035}
+.wf-outbox .k{color:#91a2ba;font-size:10px;margin-bottom:3px}.wf-outkpis{display:flex;flex-wrap:wrap;gap:6px}.wf-kpi{background:#0b1626;border:1px solid #29445f;border-radius:6px;padding:5px 8px;min-width:82px;max-width:100%}.wf-kpi .kk{font-size:9px;color:var(--dim)}.wf-kpi .vv{font-size:13px;font-weight:700;font-family:ui-monospace,Consolas,monospace;color:#bfe0ff;overflow-wrap:anywhere;line-height:1.45}.wf-kpi.ok .vv{color:var(--ok)}.wf-kpi.warn .vv{color:var(--warn)}
+.wf-check{margin-top:8px;font-size:10.5px;line-height:1.6;color:var(--dim)}.wf-ok{color:var(--ok)}.wf-warn{color:var(--warn)}.wf-bad{color:var(--bad)}
+.wf-note{font-size:10.5px;color:var(--dim);line-height:1.6;margin-top:6px}.wf-matrix{display:inline-grid;grid-template-columns:repeat(3,auto);gap:2px 10px;font-family:ui-monospace,Consolas,monospace;font-size:10.5px;color:#d5e2f2;background:#0a1422;border:1px solid #263c58;border-radius:5px;padding:5px 8px}
+.wf-stars{width:100%;border-collapse:collapse;font-size:10.5px;margin-top:4px}.wf-stars th,.wf-stars td{border-bottom:1px solid #22354d;padding:3px 4px;text-align:right;white-space:nowrap}.wf-stars th{color:var(--dim);background:transparent;position:static}.wf-stars td:first-child,.wf-stars th:first-child{text-align:left}
+.wf-final{margin-top:10px;border-top:1px solid var(--line);padding-top:9px;font-size:11px;line-height:1.7;color:#cfe0f5}.wf-tag{display:inline-block;font-size:10px;border-radius:4px;padding:1px 6px;margin-right:4px;background:#172b44;color:#9fc9ff}.wf-tag.ok{background:#12352a;color:var(--ok)}.wf-tag.warn{background:#382b12;color:var(--warn)}
+/* 单步内部工作流：输入 → 代码 → 调用/函数/数据来源 → 公式 → 数值与演算 → 输出（蛇形/移动端纵向），SVG实线箭头连接 */
+.wf-chain{position:relative;display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:46px 96px;align-items:start;margin-top:2px}
+.wf-n-box{position:relative;z-index:1;min-width:0;background:#0e1726;border:1px solid var(--line);border-radius:9px;padding:11px 12px}
+.wf-n-box h4{margin:0 0 7px;font-size:12px;color:#a9caff;font-weight:650;letter-spacing:.02em}.wf-n-box .wf-input{border:0;background:transparent;padding:0!important}.wf-n-box .wf-formula{margin:0}
+.wfn-input{grid-column:1;grid-row:1}.wfn-code{grid-column:2;grid-row:1}.wfn-calls{grid-column:2;grid-row:2}.wfn-formula{grid-column:1;grid-row:2}.wfn-calc{grid-column:1;grid-row:3}.wfn-output{grid-column:2;grid-row:3}.wf-after{grid-column:1/-1;grid-row:4;background:#0b1522;border:1px dashed #2b4565;border-radius:9px;padding:8px 11px}
+.wf-chain .wf-outbox{margin-top:0}.wf-chain .wf-check{margin-top:0}
+.wf-step-links{position:absolute;inset:0;width:100%;height:100%;overflow:visible;pointer-events:none;z-index:0}
+.wf-step-link{fill:none;stroke:#64c8ff;stroke-width:2.2;stroke-linecap:round;stroke-linejoin:round;stroke-dasharray:6 4;animation:wf-flow 1.2s linear infinite}
+.wf-concept-link{fill:none;stroke-width:2.2;stroke-linecap:round;stroke-linejoin:round;stroke-dasharray:6 4;animation:wf-flow 1.25s linear infinite}
+.wf-port-dot{stroke-width:1;opacity:.95}.wf-ct.wf-anchor{outline:2px solid currentColor;outline-offset:1px;box-shadow:0 0 0 3px rgba(255,255,255,.07);filter:brightness(1.12)}
+.wf-linkhint{font-size:10px;color:#8fb2d8;margin-top:4px;line-height:1.55}
+/* 公式 / 数值代入版（与连线版同一数据的另一种阅读方式） */
+.wf-modes{display:flex;gap:3px;background:#0c1727;border:1px solid #2a415d;border-radius:8px;padding:3px;margin-right:3px}
+.wf-modes button{background:transparent;border:0;color:#9fb6d2;padding:4px 8px;font-size:11px;border-radius:6px}
+.wf-modes button.active{background:#1d3958;color:#dcecff;font-weight:700}
+.wf-numnote{font-size:10.5px;color:#a9c6e8;line-height:1.6;background:#0d1929;border:1px dashed #335171;border-radius:7px;padding:5px 9px;margin:0 0 10px}
+.wf-numgrid{display:grid;grid-template-columns:minmax(0,1.06fr) minmax(0,.94fr);gap:16px;align-items:start}
+.wf-nblock{background:#0e1726;border:1px solid var(--line);border-radius:9px;padding:11px 12px;margin-bottom:12px;min-width:0}
+.wf-nblock h4{margin:0 0 8px;font-size:12px;color:#a9caff;font-weight:650;letter-spacing:.02em}
+.wf-nformula{border-left:3px solid #c896ff}.wf-ncode{border-left:3px solid #7fb2ff}.wf-ncalc{border-left:3px solid #57d39b}
+.wf-eqlist{display:flex;flex-direction:column;gap:4px}
+.wf-eqline{font-size:12px;line-height:1.65;overflow-wrap:anywhere}
+.wf-eqline.math{font-family:"Cambria Math","Cambria","Times New Roman",serif;font-size:17px;color:#e8effb;padding:1px 0}
+.wf-eqline.sub{font-family:ui-monospace,Consolas,"Microsoft YaHei",monospace;color:#ffcf7a;font-size:12px;padding-left:10px}
+.wf-eqline.result{font-family:ui-monospace,Consolas,"Microsoft YaHei",monospace;color:#75e3a8;font-size:12.5px;font-weight:650;padding-left:10px}
+.wf-eqline.note{font-family:ui-monospace,Consolas,"Microsoft YaHei",monospace;color:#d8b9f5;font-size:11.8px;padding-left:10px}
+.wf-code-num{font-size:11.8px;line-height:1.65;white-space:pre-wrap;overflow-wrap:anywhere}
+.wf-cn-code{color:#d6e2f4}.wf-cn-comment{color:#8fa3b8}.wf-cn-result{color:#ffcf7a}
+@media(max-width:980px){.wf-numgrid{grid-template-columns:1fr}}
+@media(max-width:980px){.wf-chain{grid-template-columns:1fr;gap:46px 0}.wf-chain .wf-n-box{grid-column:1!important;grid-row:auto!important}.wf-chain .wf-after{grid-column:1!important;grid-row:auto!important}}
+/* 概念同色标签：同一过程/同一量在输入、代码、调用、公式、演算、输出末尾复用同一色签 */
+.wf-ct{display:inline-flex;align-items:center;gap:3px;margin-left:5px;padding:0 5px;border:1px solid;border-radius:4px;font:650 9.5px/1.55 ui-monospace,Consolas,"Segoe UI",sans-serif;white-space:nowrap;vertical-align:baseline;letter-spacing:0}
+.wf-ct b{font-weight:800}.wf-chip .wf-ct,.wf-fn .wf-ct,.wf-line .wf-ct,.wf-formula .wf-ct{margin-left:5px}.wf-kpi .kk .wf-ct{margin-left:4px}
+.wf-legend{background:#101b2c;border:1px solid #2b4565;border-radius:8px;padding:7px 10px;margin:0 0 10px}.wf-legend-title{font-size:11px;color:#bcd5f5;font-weight:650;margin-bottom:4px}.wf-legend-items{display:flex;flex-wrap:wrap;gap:4px 12px}.wf-legend-item{display:inline-flex;align-items:center;gap:4px}.wf-legend-item .wf-ct{margin-left:0}
+.wf-codebox{background:#080f1b;border-radius:6px;overflow:hidden}.wf-codebox .wf-code{border:0;border-left:3px solid var(--accent);border-radius:0;background:transparent;margin:0}.wf-itemtags{padding:4px 8px 6px;background:#0a1524;border-top:1px solid #1c2f47;font-size:10px;color:var(--dim);line-height:1.8}
+.wf-fn{border-left:2px solid transparent}.wf-kpi .kk{display:flex;flex-wrap:wrap;align-items:center;gap:2px}.wf-kpi .kk .wf-ct{font-size:9px}
+@media(max-width:700px){.wf-grid{grid-template-columns:1fr}.wf-badge{flex-basis:32px;height:32px;font-size:16px}.wf-stagetitle{font-size:15px}.wf-node{min-width:118px;flex-basis:118px}.wf-kv{grid-template-columns:max-content minmax(0,1fr)}}
 </style></head><body>
 <header><div class="wrap"><h1>天顶误差修复 · 可视化 Review</h1>
 <div class="sub">2026-12-22 数据 · star-positioning __VER__ (__CODE__) · 证据由原始包与诊断 CSV 生成 · release APK SHA-256 <span class="mono">__APKSHA__</span></div>
@@ -191,26 +281,50 @@ a{color:var(--accent)} details{margin:8px 0} summary{cursor:pointer;color:var(--
 </div></header>
 <div class="wrap">
 <div class="cards" id="topCards"></div>
+<div class="panel note" style="margin-top:4px">单帧说明视频（005013 · 其他会话生成 · 约 105 秒）：<a href="explainer/section1-explainer.mp4">原版视频</a> · <a href="explainer/README.md">视频口径文档</a>　｜　<b>HTML 版本：</b><a href="numeric-workflow.html"><b>公式 / 数值代入版 →</b></a> · <a href="textbook.html"><b>教科书式精读讲义 →</b></a> · <a href="005357-case-study.html"><b>案例：005357 为什么 0.97 km →</b></a>（公式、符号、运算、函数、结果含义逐节讲解 + 小结编号回指；原版成片保留不动）</div>
 
-<h2>1. 单帧时序图：曝光窗口、IMU 补偿、自行历元与各输出节点</h2>
+<h2>1. 单帧时序与 ①–⑥ 数值工作流：输入 → 调用/公式 → 数值输出 → 下一步</h2>
 <div class="panel">
 <div class="controls">
 <button id="prev">← 上一帧</button><select id="frameSel"></select><button id="next">下一帧 →</button>
 <span class="pill" id="frameMeta"></span>
-<span class="small">时间轴以该帧曝光开始为 0 ms；蓝框=曝光，绿框=IMU窗口，紫线=曝光中点；下方节点卡片列出各过程的启动/终止/输出，不再用假的全宽过程条。</span>
+<span class="small">时序总览：时间轴以曝光开始为 0 ms（蓝框=曝光，绿框=±0.75s IMU 中点窗口，紫线=曝光中点，橙框=星表历元传播 J2000→拍摄时刻）。可切换今晚 21 个有效星帧核对时间窗口。</span>
 </div>
 <div class="timeline" id="timeline"></div>
-<div class="legend note" style="margin-top:8px"><span>■ 曝光窗口</span><span>■ ±0.75s IMU窗口（中点锚定）</span><span>■ 星表历元：2000→拍摄时刻</span><span>◆ 输出节点</span></div>
-<div class="grid2" style="margin-top:12px"><div id="nodes"></div><div>
-<div class="node"><div class="title">本帧判定（自动）</div><div id="checks" class="small"></div></div>
-<div class="node"><div class="title">理论值对比说明</div><div class="nodeout">
-<div><b class="theory">曝光中点：</b>理论 = UTC曝光开始 + 曝光时长/2；输出 = 存储的曝光中点。差应≈0 ms（帧时间戳对齐）。</div>
-<div><b class="theory">陀螺转角：</b>理论 = 窗口平均角速度 × 曝光时长/2；输出 = 曝光区间实际陀螺积分 |ω|dt。差值反映非匀速/采样误差。</div>
-<div><b class="theory">重力/天顶：</b>零星垂下 θ 的理论理想值为 0°；输出为星图天顶与模型天顶夹角。</div>
-<div><b class="theory">自行历元：</b>输出 = J2000 星表 → 拍摄时刻传播后的匹配残差/θ；对比 J2000 结果，理论主项应几乎不变（角秒级）。</div>
-<div><b class="theory">定位：</b>理论理想误差 0 km；实测对比 GNSS 真值。</div>
+<div class="legend note" style="margin-top:8px"><span>■ 曝光窗口</span><span>■ ±0.75s IMU 窗口（中点锚定）</span><span>■ 星表历元：2000→拍摄时刻</span></div>
+<div class="grid2" style="margin-top:12px"><div>
+<div class="node"><div class="title">本帧判定（时间轴自动核对）</div><div id="checks" class="small"></div></div>
+<div class="node"><div class="title">时序/理论值速览</div><div class="nodeout">
+<div><b class="theory">曝光中点：</b>UTC曝光开始 + 曝光时长/2；应与存储的曝光中点一致。</div>
+<div><b class="theory">陀螺转角：</b>窗口平均 |ω| × 曝光时长/2 为理论半曝光转角；实测为曝光区间 ∫|ω|dt，本批差值反映非匀速/采样误差。</div>
+<div><b class="theory">天顶 θ：</b>零/极小星垂下理想值为 0°；输出为星图天顶与模型天顶夹角。</div>
+<div><b class="theory">自行历元：</b>J2000 星表→拍摄时刻传播，RMS/θ 变化应为角秒/千分度级。</div>
+</div></div>
+</div><div>
+<div class="node"><div class="title">从时序总览到单步工作流</div><div class="nodeout">
+<div>上方 <b>21 帧时间轴</b>回答“每帧在物理时间上何时曝光、IMU 取哪段窗、星表从哪传到哪”。</div>
+<div style="margin-top:5px">下方 <b>①–⑥ 单步数值工作流</b>回答“数值怎么一步步算出来”：每一步先给输入，再给生产代码/调用/公式，然后是代入后的具体数字，最后把输出交给下一步。<b>点一次「下一步」只推进一步</b>。</div>
+<div style="margin-top:5px">因逐星/中间量仅在 4 个取证帧有完整诊断，工作流默认 <b>005013</b>，可切 <b>005013 / 005334 / 005357 / 005846</b>；其余 17 帧仍可看上方的时序与理论核对，但不伪造逐星输出。</div>
 </div></div>
 </div></div>
+</div>
+
+<div class="panel" id="workflow">
+<div class="wf-head">
+<div><div class="wf-title">①–⑥ 单步数值工作流 · 单帧前向追踪</div>
+<div class="note"><b>阅读/推进顺序（不是严格数据流）：</b>①曝光/时间 → ②IMU/重力 → ③历元传播 → ④检测/匹配 → ⑤TOD/天顶 → ⑥星垂/定位；顶部箭头只表示「下一次点下一步」。<b>真实数据依赖：</b><span class="wf-warn">① t_mid → ②窗口中心；① t_mid(UTC) → ③历元 jdTt（旁路，不经②）；② upCam/σ → ④姿态辅助、⑥模型天顶（旁路）；②不向③输出；</span>③ s_i(epoch) → ④匹配；④ R_icrs → ⑤；⑤ R_tod/upStar → ⑥。每一步 IN/OUT 卡与连线按真实概念标注。<br><b>单步内部工作流：</b>每步的<b>输入 → 生产代码 → 相关调用/函数/数据来源 → 公式 → 数值与演算 → 输出</b>各是一块节点；相邻块之间<b>按概念连线</b>：只连两块共同出现的概念，每条线颜色/箭头/端口与该概念色签一致（如蓝色①E、琥珀①T），锚点标签带外框；桌面两列蛇形，窄屏单列纵向。<br><b>概念同色标签：</b>单步内属于同一过程/同一量的条目（输入、代码、调用/函数、公式、代入数值、输出）末尾加<b>同一标签与同一颜色</b>；每步顶部「本步概念索引」给出一一对应说明，跨步承接的数值保留上游标签。数值来源：<span class="mono">data/workflow_traces.json</span>（当前生产 FieldAnalyzer 对4个取证帧重算；候选 profile ext=1.168870°/|dt|=0.056743°）。</div></div>
+<div class="wf-controls">
+<span class="wf-modes" role="group" aria-label="工作流显示模式"><button id="wfModeLinks" type="button">连线版</button><button id="wfModeNumeric" type="button">公式·数值代入版</button></span>
+<label class="small" for="wfFrameSel">取证帧</label><select id="wfFrameSel"></select>
+<button id="wfPrev">◀ 上一步</button><button id="wfNext" class="primary">下一步 ▶</button>
+<button id="wfPlay">自动播放</button><button id="wfReset">重置</button><span class="pill" id="wfCount">STEP 1 / 6</span>
+</div>
+</div>
+<div class="wf-orderhint">↑ 顶部节点与连接线表示<b>阅读/推进顺序</b>（点下一步依次查看），不是严格的串行数据流。<b>真实交接：</b>① t_mid→②窗口中心、① t_mid(UTC)→③历元；② upCam/σ→④辅助、⑥模型；②<b>不输出给③</b>；③ s_i(epoch)→④；④ R_icrs→⑤；⑤ R_tod/upStar→⑥。具体以每步 IN/OUT 卡片为准。</div>
+<div class="wf-strip" id="wfStrip"></div>
+<div class="wf-handoff" id="wfHandoff"></div>
+<div id="wfStage"></div>
+<div class="wf-final" id="wfFinal"></div>
 </div>
 
 <h2>2. 全帧时序数据（可排序/筛选）</h2>
@@ -226,9 +340,9 @@ a{color:var(--accent)} details{margin:8px 0} summary{cursor:pointer;color:var(--
 <tr><td>岁差矩阵方向</td><td class="bad">反岁差 RA −0.3456°</td><td class="ok">正向 RA +0.3456°</td></tr>
 <tr><td>地心→大地</td><td class="bad">二次转换，约+0.17°北偏</td><td class="ok">直接天文/大地纬度</td></tr>
 <tr><td>12/22 21帧星图 θ</td><td>旧岁差下 ~0.7°级</td><td class="ok">中位约0.08°</td></tr>
-<tr><td>位置误差中位</td><td>旧 ext+sv ~69 km</td><td class="ok">垂线__EXT__°+极小星垂 ~9.7 km（均值9.4）</td></tr>
+<tr><td>位置误差中位</td><td>旧 ext+sv ~69 km</td><td class="ok">垂线__EXT__°+极小星垂 ~10.1 km（均值 9.2；2026-12-25 修正后重跑）</td></tr>
 <tr><td>P1 半窗漂移</td><td>未补偿</td><td class="ok">中位0.005°，最大0.019°（本批非主因）</td></tr>
-<tr><td>自行传播</td><td>固定 J2000</td><td class="ok">6包抽检 RMS ±3″内，θ变化&lt;0.003°</td></tr>
+<tr><td>自行传播</td><td>固定 J2000</td><td class="ok">6包抽检 RMS ±3″内，θ变化≤0.003°</td></tr>
 </table>
 <p class="note">统计口径：21个今晚有效星帧（A14+B7，剔除024456）；生产 gravity+自行历元后拟合20有效帧、位置统计18帧（有效帧数变化已在报告中注明）。</p></div>
 </div>
@@ -257,7 +371,9 @@ __MIXED_HTML__
 <div class="panel note">相关文档：<a href="../../diagnostics/zenith-20261222-fix-1-3.md">修复1–3报告</a> · <a href="../../diagnostics/zenith-20261222-p1-p3-report.md">P1/P2/P3报告</a> · <a href="../../diagnostics/20261222-star-points/README.md">星点/天顶叠加说明</a>。生成脚本：<span class="mono">tools/make_zenith_review.py</span>。当前 active 外参/星垂由本地候选 JSON 动态读取：__EXT__° / __SV__°（不是四舍五入的旧文案）。</div>
 </div>
 <script>
+const WF_INITIAL_MODE = '__WF_MODE__';
 const ROWS = __ROWS__;
+const WORKFLOW = __WORKFLOW__;
 const sel=document.getElementById('frameSel'), svgHost=document.getElementById('timeline');
 ROWS.forEach((r,i)=>{let o=document.createElement('option');o.value=i;o.textContent=`${r.frame}.${r.batch} · ${r.exposureMs}ms`;sel.appendChild(o)});
 let cur=0;
@@ -265,7 +381,7 @@ function fmt(v,n=3){return (v===null||v===undefined||Number.isNaN(v))?'—':Numb
 function card(k,v,cls=''){return `<div class="card"><div class="k">${k}</div><div class="v ${cls}">${v}</div></div>`}
 document.getElementById('topCards').innerHTML =
   card('有效星帧','21 / 24','ok')+card('当前外参','__EXT__°','ok')+card('当前星垂','__SV__°','ok')+
-  card('新profile位置中位','9.7 km','ok')+card('P1 半窗漂移中位','0.005°','ok')+card('自行传播 θ变化','<0.003°','ok');
+  card('新profile位置中位','10.1 km','ok')+card('P1 半窗漂移中位','0.005°','ok')+card('自行传播 θ变化','≤0.003°','ok');
 function drawTimeline(r){
  const W=1120,H=190,padL=160,padR=30,left=padL,right=W-padR;
  const minMs=-800, maxMs=Math.max(900,r.exposureMs+250);
@@ -295,15 +411,6 @@ function render(){
  sel.value=cur; const r=ROWS[cur];
  document.getElementById('frameMeta').textContent=`${r.frame}.${r.batch} · ${r.exposureMs}ms · IMU样本 ${r.imuCount} · 窗口 ${fmt(r.imuSpanMs,0)}ms`;
  drawTimeline(r);
- const nodes=[
-  ['① 曝光积分', `开始 ${r.utcStartMs? new Date(r.utcStartMs).toISOString().slice(11,23)+'Z':fmt(0,1)+'ms'} → 终止 +${r.exposureMs}ms`, `实际中点 = 起点+${r.exposureMs/2}ms；理论 = 曝光开始+时长/2；存储中点与理论差 ${fmt(r.utcMidDiffMs,1)} ms`, 'done'],
-  ['② IMU 中点窗口 + 陀螺补偿', `窗口 ${fmt(-750,0)} → ${fmt(750,0)} ms；样本 ${r.imuCount}（${fmt(r.imuSpanMs,0)}ms）`, `输出陀螺曝光转角 ${fmt(r.gyroExposureIntDeg,4)}°；理论(平均ω×曝光/2)=${fmt(r.theoryExpTurnDeg,4)}°；差 ${fmt(r.expTurnDiffDeg,5)}°；半窗漂移 ${fmt(r.halfDriftDeg,3)}°`, 'done'],
-  ['③ 星表历元传播', `J2000 (2000-01-01.5) → 拍摄时刻 ${r.utcCalcMidMs? new Date(r.utcCalcMidMs).toISOString().slice(0,16):''}（同会话首帧 epochJd）`, r.p3? `抽检输出：RMS ${r.p3.j2000Rms}″→${r.p3.epochRms}″，θ ${r.p3.j2000Theta}°→${r.p3.epochTheta}°` : '输出：全部匹配星向量按自行传播；总体验证见 P3 抽检表', 'done'],
-  ['④ 星点检测/星图匹配', `开始 解码后；终止 星图三角匹配 + Wahba/星对审计`, '输出：matched 星数、rmsArcsec、R_icrs；本review抽样：6包RMS56.9–114.6″', 'done'],
-  ['⑤ 岁差/章动 + 星图天顶', `开始 R_icrs；终止 R_tod = Nutation·Precession(正向)·R_icrs`, `输出：R_tod、upStar；理论 J2000(1,0,0) RA +0.3456° / Dec +0.1502°（章动后~+0.34/+0.15）；当前θ=${fmt(r.thetaDeg,3)}°（理想0°）`, 'done'],
-  ['⑥ 模型天顶 + 星垂 + 定位', `开始 校准重力（补偿后）；终止 PositionSolver → lat/lon`, `输出：外参 __EXT__° + 星垂 __SV__°；θ(zeroSV)=${fmt(r.thetaDeg,3)}°；真值误差见总览（18帧中位9.7km）；不外推绝对理想`, 'done'],
- ];
- document.getElementById('nodes').innerHTML=nodes.map(n=>`<div class="node ${n[3]}"><div class="title">${n[0]}</div><div class="row">${n[1]}</div><div class="nodeout"><span class="pass">输出：</span>${n[2]}</div></div>`).join('');
  document.getElementById('checks').innerHTML=
   `<div>✓ 曝光中点存储差 ${fmt(r.utcMidDiffMs,1)} ms</div>
    <div>✓ IMU 窗口样本 ${r.imuCount}（理论要求≥5）</div>
@@ -322,6 +429,7 @@ function p3table(){
    out.push(`<tr><td>${r.frame}</td><td>${p.j2000Rms.toFixed(1)}″</td><td>${p.epochRms.toFixed(1)}″</td><td>${(p.epochRms-p.j2000Rms>=0?'+':'')}${(p.epochRms-p.j2000Rms).toFixed(1)}″</td><td>${p.j2000Theta.toFixed(3)}°</td><td>${p.epochTheta.toFixed(3)}°</td><td>${(p.epochTheta-p.j2000Theta>=0?'+':'')}${(p.epochTheta-p.j2000Theta).toFixed(3)}°</td></tr>`) }
  document.getElementById('p3Table').innerHTML=out.join('');
 }
+__WORKFLOW_JS__
 sel.onchange=()=>{cur=+sel.value;render()};
 document.getElementById('prev').onclick=()=>{cur=(cur+ROWS.length-1)%ROWS.length;render()};
 document.getElementById('next').onclick=()=>{cur=(cur+1)%ROWS.length;render()};
@@ -329,8 +437,12 @@ table();p3table();render();
 </script></body></html>
 '''
 html_template = html_template.replace("__ROWS__", json.dumps(rows, ensure_ascii=False))
+html_template = html_template.replace("__WORKFLOW__", json.dumps(workflow, ensure_ascii=False))
+workflow_js_path = ROOT / "tools/zenith_workflow.js"
+html_template = html_template.replace("__WORKFLOW_JS__", workflow_js_path.read_text(encoding="utf-8") if workflow_js_path.is_file() else "")
 html_template = html_template.replace("__EXT__", f"{ext_angle:.3f}").replace("__SV__", f"{sv_mag:.3f}")
 html_template = html_template.replace("__VER__", APP_VERSION).replace("__CODE__", str(APP_CODE)).replace("__APKSHA__", APK_SHA)
 html_template = html_template.replace("__AUDIT_HTML__", audit_table_html()).replace("__MIXED_HTML__", mixed_table_html())
-(OUT/"index.html").write_text(html_template, encoding="utf-8")
-print("wrote", OUT/"index.html", "frames", len(rows))
+(OUT/"index.html").write_text(html_template.replace("__WF_MODE__", "links"), encoding="utf-8")
+(OUT/"numeric-workflow.html").write_text(html_template.replace("__WF_MODE__", "numeric"), encoding="utf-8")
+print("wrote", OUT/"index.html", "and", OUT/"numeric-workflow.html", "frames", len(rows))

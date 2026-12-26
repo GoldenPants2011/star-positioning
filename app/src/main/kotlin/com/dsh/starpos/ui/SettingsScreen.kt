@@ -38,7 +38,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
 import com.dsh.starpos.BuildConfig
-import com.dsh.starpos.android.AccelBiasStore
 import com.dsh.starpos.android.DiagLog
 import com.dsh.starpos.android.AndroidTimeSource
 import com.dsh.starpos.android.SharedPreferencesStore
@@ -56,7 +55,6 @@ fun SettingsScreen(
     colorAssist: Boolean,
     onColorAssistChange: (Boolean) -> Unit,
     onOpenSelfCheck: () -> Unit,
-    onOpenBiasCalibration: () -> Unit,
     onOpenLogs: () -> Unit,
     onOpenPresets: () -> Unit,
     onOpenCleanup: () -> Unit,
@@ -66,6 +64,7 @@ fun SettingsScreen(
     val context = LocalContext.current
     val prefs = remember { context.getSharedPreferences("starpos", android.content.Context.MODE_PRIVATE) }
     var autoNtp by remember { mutableStateOf(prefs.getBoolean("auto_ntp", true)) }
+    var autoGnssTime by remember { mutableStateOf(prefs.getBoolean("auto_gnss_time", true)) }
     var coordDms by remember { mutableStateOf(prefs.getString("coord_format", "dec") == "dms") }
     var starVertical by remember { mutableStateOf(prefs.getBoolean("star_vertical", true)) }
     var jointFloor by remember { mutableStateOf(prefs.getFloat("joint_floor_deg", 0.3f)) }
@@ -108,12 +107,6 @@ fun SettingsScreen(
             ActionRow("查看会话", "采集包列表、分享/导出 ZIP", onOpenSessions)
             ActionRow("浏览诊断日志", "查看最近 2000 行（按级别着色）") { onOpenLogs() }
             ActionRow("分享诊断日志", "最近日志文件，用于排查卡帧/闪退") { shareDiagLog(context) }
-            GroupTitle("IMU 标定")
-            ActionRow(
-                "IMU 加速度计零偏标定（任意姿态拟合）",
-                "全屏独立页面，标定时不启用相机；任意姿态静置 12 s，至少 6 个、建议 8–12 个；先展示新旧对比，需手动点“保存并生效”。当前已存：${accelBiasSummary(context)}",
-                onOpenBiasCalibration,
-            )
             GroupTitle("高级")
             ToggleRow(
                 title = "自动 NTP 对时",
@@ -122,6 +115,15 @@ fun SettingsScreen(
                 onChange = {
                     autoNtp = it
                     prefs.edit().putBoolean("auto_ntp", it).apply()
+                },
+            )
+            ToggleRow(
+                title = "GNSS 可信自动对时",
+                subtitle = "打开状态聚合时，若时钟陈旧且GPS通过安全闸（授权/GPS开启/实时gps定位≤15s/精度≤50m/卫星≥4/完整性OK）则用GNSS UTC自动对时；不可信一律拒绝",
+                checked = autoGnssTime,
+                onChange = {
+                    autoGnssTime = it
+                    prefs.edit().putBoolean("auto_gnss_time", it).apply()
                 },
             )
             ActionRow(
@@ -439,12 +441,6 @@ private fun shareDiagLog(context: Context) {
     }
 }
 
-private fun accelBiasSummary(context: Context): String {
-    val e = AccelBiasStore.load(context) ?: return "未标定"
-    if (!e.calibrated) return "未标定"
-    val mg = 9.80665 / 1000.0
-    return "(%.1f, %.1f, %.1f) mg".format(e.bias[0] / mg, e.bias[1] / mg, e.bias[2] / mg)
-}
 
 @Composable
 private fun ChoiceRow(
